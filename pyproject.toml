@@ -20,6 +20,15 @@ dependencies = [
   "sahi",
   "albumentations",
   "clip @ git+https://github.com/ultralytics/CLIP.git",
+  # TIF 裁剪面板：按多边形裁剪 GeoTIFF（rasterio 自包含 GDAL，Windows 有预编译轮子）
+  "rasterio",
+  # TTS 试听：Matcha-TTS ONNX 推理 + 多语种文本前端
+  "onnxruntime",
+  "onnx",
+  "sherpa-onnx",
+  "jieba",
+  "pypinyin",
+  "ToJyutping",
 ]
 
 [project.optional-dependencies]
@@ -29,4 +38,4 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["app", "app.widgets", "app.services", "app.utils"]
+packages = ["app", "app.widgets", "app.services", "app.services.tts_tokenizer", "app.utils"]
