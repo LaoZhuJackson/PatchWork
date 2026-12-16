@@ -6,8 +6,8 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -20,8 +20,8 @@ from qfluentwidgets import (
     ComboBox, CardWidget, RadioButton, DoubleSpinBox,
 )
 
-from app.services.video_extractor import extract_frames
-from app.utils.config import get_float, get_int, get_str, set_float, set_str
+from app.services.video_extractor import extract_frames, extract_frames_batch, list_videos
+from app.utils.config import get_float, get_str, set_float, set_str
 from app.utils.message import error, info, warning
 from app.utils.worker import Worker
 
@@ -31,25 +31,43 @@ logger = get_logger(__name__)
 
 
 class ExtractWorker(Worker):
-    """后台抽帧"""
+    """后台抽帧（单文件 / 批量目录）"""
 
-    def __init__(self, video_path: str, output_dir: str, mode: str, interval: float, fmt: str) -> None:
+    status = Signal(str)
+
+    def __init__(self, target_path: str, output_dir: str, mode: str, interval: float,
+                 fmt: str, batch: bool = False) -> None:
         super().__init__()
-        self.video_path = video_path
+        self.target_path = target_path
         self.output_dir = output_dir
         self.mode = mode
         self.interval = interval
         self.fmt = fmt
+        self.batch = batch
 
     def do_work(self) -> dict:
-        return extract_frames(
-            self.video_path,
+        if self.batch:
+            result = extract_frames_batch(
+                self.target_path,
+                self.output_dir,
+                self.mode,
+                self.interval,
+                self.fmt,
+                progress_callback=lambda p: self.progress.emit(p),
+                status_callback=lambda s: self.status.emit(s),
+            )
+            result["batch"] = True
+            return result
+        result = extract_frames(
+            self.target_path,
             self.output_dir,
             self.mode,
             self.interval,
             self.fmt,
             progress_callback=lambda p: self.progress.emit(p),
         )
+        result["batch"] = False
+        return result
 
 
 class VideoExtractPanel(QWidget):
@@ -64,9 +82,18 @@ class VideoExtractPanel(QWidget):
 
         self._video_total: int = 0
         self._video_fps: float = 0.0
+        self._batch_videos = 0
+
+        # 单文件/批量 各自记住的路径
+        self._single_video = ""
+        self._batch_dir = ""
 
         self._setup_ui()
         self._load_settings()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._shutdown_worker)
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -81,6 +108,19 @@ class VideoExtractPanel(QWidget):
         path_card = CardWidget()
         path_form = QFormLayout(path_card)
 
+        target_row = QHBoxLayout()
+        self.single_radio = RadioButton("单文件")
+        self.batch_radio = RadioButton("批量目录")
+        self.single_radio.setChecked(True)
+        self._target_group = QButtonGroup(self)
+        self._target_group.addButton(self.single_radio, 0)
+        self._target_group.addButton(self.batch_radio, 1)
+        self._target_group.buttonClicked.connect(self._on_target_mode_changed)
+        target_row.addWidget(self.single_radio)
+        target_row.addWidget(self.batch_radio)
+        target_row.addStretch()
+        path_form.addRow(BodyLabel("抽帧模式:"), target_row)
+
         video_row = QHBoxLayout()
         self.video_edit = LineEdit()
         self.video_edit.setPlaceholderText("选择视频文件...")
@@ -89,7 +129,8 @@ class VideoExtractPanel(QWidget):
         self.video_btn.clicked.connect(self._browse_video)
         video_row.addWidget(self.video_edit, 1)
         video_row.addWidget(self.video_btn)
-        path_form.addRow(BodyLabel("视频文件:"), video_row)
+        self.video_label = BodyLabel("视频文件:")
+        path_form.addRow(self.video_label, video_row)
 
         out_row = QHBoxLayout()
         self.out_edit = LineEdit()
@@ -98,7 +139,8 @@ class VideoExtractPanel(QWidget):
         self.out_btn.clicked.connect(self._browse_out)
         out_row.addWidget(self.out_edit, 1)
         out_row.addWidget(self.out_btn)
-        path_form.addRow(BodyLabel("输出目录:"), out_row)
+        self.out_label = BodyLabel("输出目录:")
+        path_form.addRow(self.out_label, out_row)
 
         layout.addWidget(path_card)
 
@@ -172,9 +214,54 @@ class VideoExtractPanel(QWidget):
 
         layout.addStretch()
 
+    # ---- 单文件 / 批量 切换 ----
+
+    def _is_batch(self) -> bool:
+        return self._target_group.checkedId() == 1
+
+    def _on_target_mode_changed(self) -> None:
+        batch = self._is_batch()
+        set_str("extract_target_mode", "batch" if batch else "single")
+
+        if batch:
+            self.video_label.setText("视频目录:")
+            self.out_label.setText("输出根目录:")
+            self.video_edit.setPlaceholderText("选择视频所在目录...")
+            self.video_btn.setText("📁")
+            self._single_video = self.video_edit.text().strip() or self._single_video
+            self.video_edit.setText(self._batch_dir)
+            self.video_info.setText("")
+            self._batch_videos = 0
+            self._update_estimate()
+            if self._batch_dir:
+                self._scan_batch_dir(self._batch_dir)
+        else:
+            self.video_label.setText("视频文件:")
+            self.out_label.setText("输出目录:")
+            self.video_edit.setPlaceholderText("选择视频文件...")
+            self.video_btn.setText("📄")
+            self._batch_dir = self.video_edit.text().strip() or self._batch_dir
+            self.video_edit.setText(self._single_video)
+            if self._single_video and Path(self._single_video).is_file():
+                self._load_video(self._single_video)
+            else:
+                self.video_info.setText("")
+                self._video_total = 0
+                self._video_fps = 0.0
+                self._update_estimate()
+
     # ---- 预估 ----
 
     def _update_estimate(self) -> None:
+        if self._is_batch():
+            if self._batch_videos > 0:
+                self.estimate_label.setText(
+                    f"共 {self._batch_videos} 个视频，每个视频输出到输出根目录下的同名子文件夹"
+                )
+            else:
+                self.estimate_label.setText("")
+            return
+
         if self._video_total <= 0 or self._video_fps <= 0:
             self.estimate_label.setText("")
             return
@@ -227,13 +314,26 @@ class VideoExtractPanel(QWidget):
     # ---- 路径 ----
 
     def _browse_video(self) -> None:
+        if self._is_batch():
+            path = QFileDialog.getExistingDirectory(
+                self, "选择视频目录", self.video_edit.text()
+            )
+            if not path:
+                return
+            self.video_edit.setText(path)
+            self._batch_dir = path
+            set_str("extract_video_dir", path)
+            self._scan_batch_dir(path)
+            return
+
         path, _ = QFileDialog.getOpenFileName(
             self, "选择视频文件", self.video_edit.text(),
-            "Video Files (*.mp4 *.avi *.mov *.mkv *.flv *.wmv);;All Files (*)"
+            "Video Files (*.mp4 *.avi *.mov *.mkv *.flv *.wmv *.m4v *.webm *.ts);;All Files (*)"
         )
         if not path:
             return
         self.video_edit.setText(path)
+        self._single_video = path
         set_str("extract_video_path", path)
         self._load_video(path)
 
@@ -244,6 +344,19 @@ class VideoExtractPanel(QWidget):
         if path:
             self.out_edit.setText(path)
             set_str("extract_output_dir", path)
+
+    def _scan_batch_dir(self, path: str) -> None:
+        videos = list_videos(path)
+        self._batch_videos = len(videos)
+        if videos:
+            preview = "、".join(v.name for v in videos[:3])
+            more = f" 等 {len(videos)} 个" if len(videos) > 3 else ""
+            self.video_info.setText(f"共找到 {len(videos)} 个视频: {preview}{more}")
+        elif Path(path).is_dir():
+            self.video_info.setText("⚠ 目录中没有找到视频文件")
+        else:
+            self.video_info.setText("⚠ 目录不存在")
+        self._update_estimate()
 
     def _load_video(self, path: str) -> None:
         import cv2
@@ -265,14 +378,24 @@ class VideoExtractPanel(QWidget):
     # ---- 抽帧 ----
 
     def _on_extract(self) -> None:
-        video = self.video_edit.text().strip()
+        target = self.video_edit.text().strip()
         out = self.out_edit.text().strip()
+        batch = self._is_batch()
 
-        if not video or not Path(video).is_file():
-            warning("错误", "请选择有效的视频文件", self)
-            return
+        if batch:
+            if not target or not Path(target).is_dir():
+                warning("错误", "请选择有效的视频目录", self)
+                return
+        else:
+            if not target or not Path(target).is_file():
+                warning("错误", "请选择有效的视频文件", self)
+                return
         if not out:
             warning("错误", "请选择输出目录", self)
+            return
+
+        if self._worker is not None and self._worker.isRunning():
+            warning("提示", "抽帧正在进行中，请等待完成", self)
             return
 
         mode = "frame" if self._mode_group.checkedId() == 1 else "time"
@@ -287,17 +410,20 @@ class VideoExtractPanel(QWidget):
         self.extract_btn.setEnabled(False)
         self.progress.setVisible(True)
         self.progress.setValue(0)
-        self.status_label.setText("正在抽帧...")
+        self.status_label.setText("正在抽帧..." if not batch else "正在批量抽帧...")
         self._set_inputs_enabled(False)
 
-        self._worker = ExtractWorker(video, out, mode, interval, fmt)
+        self._worker = ExtractWorker(target, out, mode, interval, fmt, batch=batch)
         self._worker.finished.connect(self._on_finished)
         self._worker.error.connect(self._on_error)
         self._worker.progress.connect(self.progress.setValue)
+        self._worker.status.connect(self.status_label.setText)
         self._worker.start()
 
     def _set_inputs_enabled(self, enabled: bool) -> None:
         """抽帧期间禁用输入控件，防止嵌套对话框"""
+        self.single_radio.setEnabled(enabled)
+        self.batch_radio.setEnabled(enabled)
         self.video_edit.setEnabled(enabled)
         self.video_btn.setEnabled(enabled)
         self.out_edit.setEnabled(enabled)
@@ -311,6 +437,30 @@ class VideoExtractPanel(QWidget):
         self._set_inputs_enabled(True)
         self.extract_btn.setEnabled(True)
         self.progress.setVisible(False)
+
+        if result.get("batch"):
+            failed = result.get("failed", [])
+            self.status_label.setText(
+                f"✅ 批量完成！{result['total_videos']} 个视频，共抽取 {result['extracted']} 帧"
+                f" → {result['output_dir']}"
+            )
+            lines = [
+                f"视频数量: {result['total_videos']}",
+                f"成功: {len(result.get('details', []))}",
+                f"失败: {len(failed)}",
+                f"共抽取: {result['extracted']} 帧",
+                f"输出根目录: {result['output_dir']}",
+            ]
+            if failed:
+                lines.append("")
+                lines.append("失败列表:")
+                for item in failed[:10]:
+                    lines.append(f"  {item['video'].name}: {item['error']}")
+                if len(failed) > 10:
+                    lines.append(f"  ... 另有 {len(failed) - 10} 个")
+            info("批量抽帧完成", "\n".join(lines), self)
+            return
+
         self.status_label.setText(
             f"✅ 完成！共抽取 {result['extracted']} 帧 → {result['output_dir']}"
         )
@@ -331,14 +481,16 @@ class VideoExtractPanel(QWidget):
         self.status_label.setText("❌ 抽帧失败")
         error("抽帧失败", err_msg, self)
 
+    def _shutdown_worker(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.terminate()
+            self._worker.wait(2000)
+
     # ---- 持久化 ----
 
     def _load_settings(self) -> None:
-        path = get_str("extract_video_path")
-        if path:
-            self.video_edit.setText(path)
-            self._load_video(path)
-
+        self._single_video = get_str("extract_video_path")
+        self._batch_dir = get_str("extract_video_dir")
         self.out_edit.setText(get_str("extract_output_dir"))
 
         fmt = get_str("extract_format", "jpg")
@@ -350,5 +502,16 @@ class VideoExtractPanel(QWidget):
         else:
             self.time_radio.setChecked(True)
         self._on_mode_changed()
+
+        target_mode = get_str("extract_target_mode", "single")
+        if target_mode == "batch":
+            self.batch_radio.setChecked(True)
+            self._on_target_mode_changed()
+        else:
+            self.single_radio.setChecked(True)
+            if self._single_video:
+                self.video_edit.setText(self._single_video)
+                if Path(self._single_video).is_file():
+                    self._load_video(self._single_video)
 
         self._update_estimate()
