@@ -10,7 +10,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QHBoxLayout,
-    QLabel,
     QVBoxLayout,
     QWidget,
 )
@@ -35,6 +34,7 @@ _MODULES = [
     (FIF.SAVE_AS, "导出ONNX", ".pt → ONNX 转换"),
     (FIF.TILES, "Label预览", "YOLO 标注文件可视化预览"),
     (FIF.LINK, "X-AnyLabeling", "一键启动外部标注工具"),
+    (FIF.MICROPHONE, "TTS 试听", "Matcha-TTS 多音色试听，支持粤语与语速调节"),
 ]
 
 _BANNER_PATH = (
