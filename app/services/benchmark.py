@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+from PySide6.QtGui import QImage, QImageReader
 
 from app.adapters.base import InferenceAdapter
 from app.services.label_reader import IMAGE_EXTS, parse_yolo_label
@@ -29,6 +30,16 @@ class BenchmarkRunner(Worker):
         self.image_dir = image_dir
         self.label_dir = label_dir
         self.iou_threshold = iou_threshold
+
+    @staticmethod
+    def _image_size(path: Path) -> tuple[int, int]:
+        """Worker 线程安全的图片尺寸读取（禁止使用 QPixmap）。"""
+        reader = QImageReader(str(path))
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            return size.width(), size.height()
+        image = QImage(str(path))
+        return image.width(), image.height()
 
     def do_work(self) -> list[dict]:
         images = sorted(
@@ -59,9 +70,8 @@ class BenchmarkRunner(Worker):
             all_gts: list[dict] = []
 
             for i, (img_path, lbl_path) in enumerate(pairs):
-                from PySide6.QtGui import QPixmap
-                pix = QPixmap(str(img_path))
-                img_w, img_h = pix.width(), pix.height()
+                # 这里运行在 Worker 线程：QPixmap 不能跨线程使用，用 QImageReader 取尺寸
+                img_w, img_h = self._image_size(img_path)
 
                 preds = adapter.infer(img_path)
                 gts = parse_yolo_label(lbl_path, img_w, img_h)
@@ -96,9 +106,6 @@ class BenchmarkRunner(Worker):
             # 一次性评估
             per_class = evaluate(all_preds, all_gts, self.iou_threshold)
 
-            p_mean = np.mean([v["P"] for v in per_class.values()]) if per_class else 0.0
-            r_mean = np.mean([v["R"] for v in per_class.values()]) if per_class else 0.0
-            f1_mean = np.mean([v["F1"] for v in per_class.values()]) if per_class else 0.0
             ap_mean = np.mean([v["AP50"] for v in per_class.values()]) if per_class else 0.0
 
             results.append({
