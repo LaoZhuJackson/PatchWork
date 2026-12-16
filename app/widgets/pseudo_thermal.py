@@ -29,6 +29,7 @@ from app.utils.config import (
     get_str, set_str, get_int, set_int, get_bool, set_bool,
     get_float, set_float,
 )
+from app.utils.disk import DiskGuard, DiskSpaceError, check_disk_space
 from app.utils.message import error, info
 from app.utils.worker import Worker
 from app.widgets.path_browser import PathBrowser
@@ -62,11 +63,13 @@ class PseudoThermalWorker(Worker):
 
     def do_work(self) -> dict:
         aug = PseudoThermalAug(self.config)
+        guard = DiskGuard(self.output_dir, action="批量伪热红外写入")
         total = len(self.image_paths)
         success = 0
         failed: list[str] = []
 
         for i, path in enumerate(self.image_paths):
+            guard.check()
             img = cv2.imread(str(path))
             if img is None:
                 failed.append(f"{path.name}: 无法读取")
@@ -81,7 +84,8 @@ class PseudoThermalWorker(Worker):
 
             out_path = self.output_dir / f"{path.stem}_thermal.jpg"
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(out_path), cv2.cvtColor(result, cv2.COLOR_RGB2BGR))
+            if not cv2.imwrite(str(out_path), cv2.cvtColor(result, cv2.COLOR_RGB2BGR)):
+                raise RuntimeError(f"写入图片失败（可能是磁盘已满）: {out_path}")
             success += 1
             self.progress.emit(int((i + 1) / total * 100))
 
@@ -293,8 +297,15 @@ class PseudoThermalPanel(QWidget):
         out_dir.mkdir(parents=True, exist_ok=True)
 
         out_path = out_dir / f"{input_path.stem}_thermal.jpg"
-        cv2.imwrite(str(out_path),
-                    cv2.cvtColor(self._current_result, cv2.COLOR_RGB2BGR))
+        try:
+            check_disk_space(out_path, self._current_result.nbytes, action="保存伪热红外图片")
+        except DiskSpaceError as exc:
+            error("磁盘空间不足", str(exc), self)
+            return
+        if not cv2.imwrite(str(out_path),
+                           cv2.cvtColor(self._current_result, cv2.COLOR_RGB2BGR)):
+            error("保存失败", f"写入图片失败（可能是磁盘已满）: {out_path}", self)
+            return
         self.status_label.setText(f"已保存: {out_path.name}")
         logger.info(f"Saved pseudo-thermal → {out_path}")
 

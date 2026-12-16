@@ -19,6 +19,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app.utils.disk import DiskGuard, DiskSpaceError
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
@@ -504,6 +506,7 @@ def refine_dir(
     label_dir = Path(label_dir)
     out_dir = Path(out_dir)
     mask_dir = Path(mask_dir) if mask_dir else None
+    guard = DiskGuard(out_dir, action="SD 边缘自然化写入")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     pairs = discover_pairs(img_dir, label_dir)
@@ -514,6 +517,7 @@ def refine_dir(
     }
 
     for i, (stem, img_path, label_path) in enumerate(pairs):
+        guard.check()
         out_path = out_dir / img_path.name
         try:
             if out_path.exists() and not overwrite:
@@ -552,7 +556,10 @@ def refine_dir(
 
         except FileNotFoundError:
             stats["read_error"] += 1
+        except DiskSpaceError:
+            raise
         except Exception:
+            guard.check(force=True)  # 若是磁盘写满导致，直接抛出 DiskSpaceError
             stats["other_error"] += 1
             if stats["other_error"] <= 3:
                 logger.exception("SD 自然化失败 [%s]", stem)

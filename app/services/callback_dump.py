@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from app.utils.disk import DiskSpaceError, check_disk_space
+
 logger = logging.getLogger(__name__)
 
 _RECORD = dict  # {index,ts,ip,method,path,query,headers,body,pretty}
@@ -65,6 +67,7 @@ class CallbackDumper:
         self._route = ""
         self._records: list[_RECORD] = []
         self._lock = threading.Lock()
+        self._dump_low_space_warned = False
 
     # ---- 状态 ----
     @property
@@ -143,9 +146,23 @@ class CallbackDumper:
             "pretty": pretty,
         }
         if self._dump_path:
-            self._dump_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._dump_path.open("a", encoding="utf-8") as f:
-                f.write(f"\n==== {rec['ts']} {method} {path}?{query} from {ip} ====\n{pretty}\n")
+            text = f"\n==== {rec['ts']} {method} {path}?{query} from {ip} ====\n{pretty}\n"
+            try:
+                check_disk_space(
+                    self._dump_path,
+                    len(text.encode("utf-8")),
+                    action="写入回调记录",
+                )
+                self._dump_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._dump_path.open("a", encoding="utf-8") as f:
+                    f.write(text)
+                self._dump_low_space_warned = False
+            except DiskSpaceError as exc:
+                if not self._dump_low_space_warned:
+                    self._dump_low_space_warned = True
+                    logger.warning("磁盘空间不足，回调记录已暂停写入: %s", exc)
+            except OSError as exc:
+                logger.warning("回调记录写入失败: %s", exc)
         with self._lock:
             self._records.append(rec)
         logger.info("[cb] #%d %s %s%s len=%d", rec["index"], method, path, query, len(body))

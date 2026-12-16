@@ -10,6 +10,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from app.utils.disk import DiskGuard
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
@@ -227,6 +229,7 @@ def generate_framediff_dataset(
         {total, success, missing_current, missing_history, unreadable, write_error, other_error}
     """
     gap_a, gap_b = gaps
+    guard = DiskGuard(output_dir, action="生成帧差数据集")
     output_dir.mkdir(parents=True, exist_ok=True)
 
     out_img_dir = output_dir / "images"
@@ -254,6 +257,7 @@ def generate_framediff_dataset(
     }
 
     for idx, stem in enumerate(stems):
+        guard.check()
         try:
             video_id = parse_video_id(stem)
             frame_number = parse_frame_number(stem)
@@ -314,6 +318,7 @@ def generate_framediff_dataset(
             stats["success"] += 1
 
         except Exception:
+            guard.check(force=True)  # 若是磁盘写满导致，直接抛出 DiskSpaceError
             stats["other_error"] += 1
             if stats["other_error"] <= 3:
                 logger.exception("生成帧差失败 [%s]: %s", stem, dest_img)

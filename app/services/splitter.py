@@ -1,10 +1,24 @@
 """确认是否配对并划分数据集"""
 from __future__ import annotations
 
+import os
 import random
 import shutil
 from pathlib import Path
 from typing import Callable
+
+from app.utils.disk import DiskGuard, check_disk_space, total_size
+
+def _same_device(a: Path, b: Path) -> bool:
+    """判断两个路径是否位于同一磁盘（跨盘移动实际是复制+删除）。"""
+    def _existing(p: Path) -> Path:
+        while not p.exists() and p != p.parent:
+            p = p.parent
+        return p
+    try:
+        return os.stat(_existing(Path(a))).st_dev == os.stat(_existing(Path(b))).st_dev
+    except OSError:
+        return False
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
@@ -69,6 +83,13 @@ def split_dataset(
         "test": pairs[n_train+n_val:],
     }
 
+    # 磁盘保护：复制模式按源文件总大小预估；跨盘移动本质也是复制
+    required = 0
+    if mode != "move" or not _same_device(image_dir, output_dir):
+        required = total_size([p for pair in pairs for p in pair])
+    check_disk_space(output_dir, required, action="划分数据集")
+    guard = DiskGuard(output_dir, action="划分数据集")
+
     # 复制到输出目录
     processed = 0
     for split_name, split_pairs in splits.items():
@@ -78,6 +99,7 @@ def split_dataset(
         lbl_out.mkdir(parents=True, exist_ok=True)
 
         for img, lbl in split_pairs:
+            guard.check()
             if mode == "move":
                 shutil.move(str(img), img_out / img.name)
                 shutil.move(str(lbl), lbl_out / lbl.name)

@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from app.utils.disk import atomic_write_text
+
 # 默认 X-AnyLabeling 版本号（仅写入 JSON version 字段，格式固定为 4 角点）
 DEFAULT_XAL_VERSION = "4.0.0-beta.13"
 
@@ -48,15 +50,20 @@ def export_yolo(records, out_dir) -> dict:
             bw = (x2 - x1) / W
             bh = (y2 - y1) / H
             lines.append(f"{int(b['cls_id'])} {cx:.6f} {cy:.6f} {bw:.6f} {bh:.6f}")
-        (lbl / f"{rec['stem']}.txt").write_text(
-            "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        atomic_write_text(
+            lbl / f"{rec['stem']}.txt",
+            "\n".join(lines) + ("\n" if lines else ""),
+            action="写入 YOLO 标签",
+        )
         written += 1
 
     names = "\n".join(f"  {k}: {v}" for k, v in sorted(cls_map.items()))
-    (out / "data.yaml").write_text(
+    atomic_write_text(
+        out / "data.yaml",
         f"path: {out.resolve().as_posix()}\n"
         f"train: images\nval: images\n\nnames:\n{names}\n",
-        encoding="utf-8")
+        action="写入 data.yaml",
+    )
 
     return {"labels": written, "classes": len(cls_map)}
 
@@ -96,8 +103,11 @@ def export_xanylabeling(records, out_dir, version: str = DEFAULT_XAL_VERSION) ->
             "imageHeight": rec["height"],
             "imageWidth": rec["width"],
         }
-        (img_dir / f"{rec['stem']}.json").write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(
+            img_dir / f"{rec['stem']}.json",
+            json.dumps(data, ensure_ascii=False, indent=2),
+            action="写入 X-AnyLabeling JSON",
+        )
         written += 1
 
     return {"json": written}

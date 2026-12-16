@@ -5,6 +5,8 @@ import traceback
 
 from PySide6.QtCore import QThread, Signal
 
+from app.utils.disk import DiskSpaceError
+
 class Worker(QThread):
     """后台线程基类，耗时操作放在 run() 里，结果通过信号传递"""
     finished = Signal(object) # 结果数据
@@ -23,6 +25,9 @@ class Worker(QThread):
         try:
             result = self.do_work()
             self.finished.emit(result)
+        except DiskSpaceError as exc:
+            # 磁盘保护：直接展示可读的提示，不附带 traceback
+            self.error.emit(str(exc))
         except Exception:
             self.error.emit(traceback.format_exc())
             

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import cv2
-
 from PySide6.QtCore import Qt, QRectF
 from PySide6.QtWidgets import (
     QButtonGroup, QHBoxLayout, QVBoxLayout, QWidget,
@@ -27,6 +25,7 @@ from app.utils.config import (
     get_str, set_str, get_int, set_int, get_float, set_float, get_bool, set_bool,
 )
 from app.utils.message import error, info
+from app.utils.image_size import read_image_size
 from app.utils.worker import Worker
 from app.widgets.image_browser import ImageBrowser
 from app.widgets.path_browser import PathBrowser
@@ -116,10 +115,10 @@ class CompositeWorker(Worker):
 
 def _yolo_to_annotations(yolo_anns: list[dict], image_path: Path) -> list[dict]:
     """把 YOLO 归一化标注 (cx,cy,w,h) 转为 ImageViewer 格式 (QRectF)"""
-    img = cv2.imread(str(image_path))
-    if img is None:
+    size = read_image_size(image_path)
+    if size is None:
         return []
-    h, w = img.shape[:2]
+    w, h = size
     annotations: list[dict] = []
     for ann in yolo_anns:
         cx, cy, bw, bh = ann["cx"], ann["cy"], ann["w"], ann["h"]
