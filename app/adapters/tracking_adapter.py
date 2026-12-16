@@ -4,12 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
-import supervision as sv
 from PySide6.QtCore import QRectF
-from ultralytics import YOLO
 
 from app.adapters.base import InferenceAdapter
 from app.services.label_reader import get_color
+from app.utils.ml_boot import ensure_ultralytics_ready
 
 
 class TrackingAdapter(InferenceAdapter):
@@ -28,7 +27,7 @@ class TrackingAdapter(InferenceAdapter):
         self._conf = conf
         self._iou = iou
         self._imgsz = imgsz
-        self._model: YOLO | None = None
+        self._model = None
         self._class_names: dict[int, str] = {}
 
         # 跟踪器名称显示
@@ -39,6 +38,9 @@ class TrackingAdapter(InferenceAdapter):
         return f"YOLO + {self._tracker_name} 跟踪"
 
     def load_model(self) -> None:
+        ensure_ultralytics_ready()
+        from ultralytics import YOLO
+
         self._model = YOLO(str(self._model_path))
         self._class_names = self._model.names or {}
         # reset tracking state for new benchmark run
@@ -61,6 +63,8 @@ class TrackingAdapter(InferenceAdapter):
             imgsz=self._imgsz,
             verbose=False,
         )
+
+        import supervision as sv
 
         detections = sv.Detections.from_ultralytics(results[0])
         annotations: list[dict] = []

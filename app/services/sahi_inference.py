@@ -8,10 +8,10 @@ from typing import Callable
 import cv2
 import numpy as np
 from PySide6.QtCore import QRectF, QPointF
-from sahi import AutoDetectionModel
-from sahi.predict import get_sliced_prediction
 
 from app.services.label_reader import get_color
+from app.utils.disk import check_disk_space
+from app.utils.ml_boot import ensure_ultralytics_ready
 
 
 @dataclass
@@ -33,9 +33,12 @@ class SahiInferenceService:
 
     def __init__(self, config: SahiConfig) -> None:
         self.config = config
-        self._model: AutoDetectionModel | None = None
+        self._model = None
 
     def load_model(self) -> None:
+        ensure_ultralytics_ready()
+        from sahi import AutoDetectionModel
+
         self._model = AutoDetectionModel.from_pretrained(
             model_type=self.config.model_type,
             model_path=str(self.config.model_path),
@@ -52,6 +55,8 @@ class SahiInferenceService:
         self._ensure_loaded()
         if self._model is None:
             raise RuntimeError("SAHI 模型未加载")
+
+        from sahi.predict import get_sliced_prediction
 
         result = get_sliced_prediction(
             image=str(image_path),
@@ -112,6 +117,9 @@ class SahiInferenceService:
     def save_visualization(self, image_path: Path, output_path: Path) -> None:
         """保存带标注的可视化图片"""
         self._ensure_loaded()
+        check_disk_space(output_path, action="保存可视化图片")
+        from sahi.predict import get_sliced_prediction
+
         result = get_sliced_prediction(
             image=str(image_path),
             detection_model=self._model,
