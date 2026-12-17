@@ -8,6 +8,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from app.utils.disk import atomic_write_text, check_disk_space
+
 logger = logging.getLogger(__name__)
 
 # SD 边缘自然化默认参数（refiner 传参时仅覆盖显式给定的项）
@@ -41,6 +43,8 @@ class BackgroundRemover:
         return self._model_name
 
     def load_model(self, model_path: str) -> None:
+        from app.utils.ml_boot import ensure_ultralytics_ready
+        ensure_ultralytics_ready()
         from ultralytics import SAM
         self._model = SAM(model_path)
         self._model_name = model_path
@@ -84,6 +88,7 @@ class BackgroundRemover:
 
         rgba = np.dstack([bgr, alpha])
 
+        check_disk_space(output_path, rgba.nbytes, action="保存抠图结果")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # OpenCV imwrite 对 RGBA PNG 支持不稳定，用 PIL 写
         from PIL import Image
@@ -288,8 +293,13 @@ class ImageCompositor:
             except Exception:
                 logger.exception("SD 边缘自然化失败，保留原始合成结果 [%s]", target_path)
 
+        required = int(target.nbytes)
+        if save_mask_to is not None:
+            required += int(mask_acc.nbytes)
+        check_disk_space(output_path, required, action="保存合成图片")
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(output_path), target)
+        if not cv2.imwrite(str(output_path), target):
+            raise RuntimeError(f"写入合成图片失败（可能是磁盘已满）: {output_path}")
         if save_mask_to is not None:
             save_mask_to.parent.mkdir(parents=True, exist_ok=True)
             ok, buf = cv2.imencode(".png", mask_acc)
@@ -395,6 +405,15 @@ def _match_histogram_region(src: np.ndarray, ref: np.ndarray) -> np.ndarray:
     if src.shape != ref.shape:
         return src
 
+    # 快速路径：uint8 图像只有 256 个取值，用直方图 + 256 项 LUT 代替
+    # 全量排序/逐像素插值（O(N log N) → O(N)，内存 O(256)）。
+    if (
+        src.dtype == np.uint8
+        and ref.dtype == np.uint8
+        and src.ndim in (2, 3)
+    ):
+        return _match_histogram_uint8(src, ref)
+
     result = np.empty_like(src)
     for c in range(src.shape[2] if src.ndim == 3 else 1):
         if src.ndim == 3:
@@ -418,6 +437,68 @@ def _match_histogram_region(src: np.ndarray, ref: np.ndarray) -> np.ndarray:
             result = mapped.reshape(src.shape)
 
     return np.clip(result, 0, 255).astype(np.uint8)
+
+
+def _match_lut_u8(s_ch: np.ndarray, r_ch: np.ndarray) -> np.ndarray:
+    """计算单通道 uint8 直方图匹配的 256 项 LUT。"""
+    s_hist = np.bincount(s_ch.ravel(), minlength=256).astype(np.float64)
+    r_hist = np.bincount(r_ch.ravel(), minlength=256).astype(np.float64)
+    n_src = s_hist.sum()
+    n_ref = r_hist.sum()
+    if n_src <= 0 or n_ref <= 0:
+        return np.arange(256, dtype=np.uint8)
+
+    # 与 np.searchsorted(sorted, v, side='right') / len 等价
+    s_cdf = np.cumsum(s_hist) / n_src
+    # 参考图排序数组的累积计数，用于 O(1) 查询第 k 个元素
+    r_cum = np.cumsum(r_hist)
+    m = int(n_ref)
+
+    def _ref_at(idx):
+        return np.searchsorted(r_cum, idx, side='right')
+
+    if m <= 1:
+        return np.full(256, int(_ref_at(0)), dtype=np.uint8)
+
+    # 复现 np.interp(q, linspace(0, 1, m), r_sorted)（不实际展开 r_sorted）
+    step = 1.0 / (m - 1)
+    pos = s_cdf * (m - 1)
+    j = np.clip(np.floor(pos).astype(np.int64), 0, m - 2)
+    for _ in range(3):
+        x0 = j * step
+        x1 = np.where(j + 1 == m - 1, 1.0, (j + 1) * step)
+        too_low = s_cdf < x0
+        too_high = s_cdf >= x1
+        if not too_low.any() and not too_high.any():
+            break
+        j = np.clip(
+            np.where(too_low, j - 1, np.where(too_high, j + 1, j)),
+            0, m - 2,
+        )
+    x0 = j * step
+    x1 = np.where(j + 1 == m - 1, 1.0, (j + 1) * step)
+    y0 = _ref_at(j).astype(np.float64)
+    y1 = _ref_at(j + 1).astype(np.float64)
+    mapped = (y1 - y0) / (x1 - x0) * (s_cdf - x0) + y0
+    first_val = float(_ref_at(np.array([0]))[0])
+    last_val = float(_ref_at(np.array([m - 1]))[0])
+    mapped = np.where(s_cdf <= 0.0, first_val, mapped)
+    mapped = np.where(s_cdf >= 1.0, last_val, mapped)
+
+    return np.clip(mapped, 0, 255).astype(np.uint8)
+
+
+def _match_histogram_uint8(src: np.ndarray, ref: np.ndarray) -> np.ndarray:
+    if src.ndim == 2:
+        lut = _match_lut_u8(src, ref)
+        return lut[src]
+
+    n_ch = src.shape[2]
+    result = np.empty_like(src)
+    for c in range(n_ch):
+        lut = _match_lut_u8(src[:, :, c], ref[:, :, c])
+        result[:, :, c] = lut[src[:, :, c]]
+    return result
 
 
 # ---- 标签合并工具 ----
@@ -454,4 +535,8 @@ def merge_labels(
             f"{ann['w']:.6f} {ann['h']:.6f}"
         )
 
-    out_path.write_text("\n".join(line for line in lines if line), encoding="utf-8")
+    atomic_write_text(
+        out_path,
+        "\n".join(line for line in lines if line),
+        action="写入合并标签",
+    )

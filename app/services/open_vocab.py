@@ -5,11 +5,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import supervision as sv
 from PySide6.QtCore import QRectF, QPointF
-from ultralytics import YOLO
 
 from app.services.label_reader import get_color
+from app.utils.ml_boot import ensure_ultralytics_ready
 
 class OpenVocabEngine:
     """YOLOE 开放词汇推理引擎
@@ -27,7 +26,7 @@ class OpenVocabEngine:
     """
 
     def __init__(self) -> None:
-        self._model: YOLO | None = None
+        self._model = None
         self._model_path: str = ""
         self._class_names: list[str] = []
         self._prompt_set: bool = False
@@ -57,6 +56,9 @@ class OpenVocabEngine:
         注意：必须是支持文本提示的 YOLOE 模型（非 prompt-free 变体）,
         例如 yoloe-26n-seg.pt 而不是 yoloe-26n-seg-pf.pt。
         """
+        ensure_ultralytics_ready()
+        from ultralytics import YOLO
+
         try:
             self._model = YOLO(str(model_path))
         except AttributeError as e:
@@ -127,6 +129,8 @@ class OpenVocabEngine:
                 ) from e
             raise
         results = results[0]
+
+        import supervision as sv
 
         detections = sv.Detections.from_ultralytics(results)
         annotations: list[dict] = []

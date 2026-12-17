@@ -24,6 +24,8 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from app.utils.disk import DiskGuard, DiskSpaceError, atomic_write_text
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
@@ -177,6 +179,7 @@ def prepare_icafusion_pairs(
         H = DEFAULT_H
 
     output_dir = Path(output_dir)
+    guard = DiskGuard(output_dir, action="生成 ICAFusion 数据")
     out_vis = output_dir / "visible"
     out_ir = output_dir / "ir"
     out_vis.mkdir(parents=True, exist_ok=True)
@@ -195,6 +198,7 @@ def prepare_icafusion_pairs(
             progress_callback(int((idx + 1) / total * 100))
 
     for idx, (fk, vis_path, ir_path) in enumerate(pairs):
+        guard.check()
         stem = Path(vis_path).stem
         try:
             out_v = out_vis / f"{stem}.jpg"
@@ -218,15 +222,19 @@ def prepare_icafusion_pairs(
 
         except FileNotFoundError:
             stats["read_error"] += 1
+        except DiskSpaceError:
+            raise
         except Exception:
+            guard.check(force=True)  # 若是磁盘写满导致，直接抛出 DiskSpaceError
             stats["other_error"] += 1
             if stats["other_error"] <= 3:
                 logger.exception("处理失败 [%s]", fk)
 
         _report(idx)
 
-    (output_dir / "crop_params.json").write_text(
+    atomic_write_text(
+        output_dir / "crop_params.json",
         json.dumps(crop_params, indent=2, ensure_ascii=False),
-        encoding="utf-8",
+        action="写入 crop_params.json",
     )
     return stats

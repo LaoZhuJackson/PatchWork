@@ -32,6 +32,14 @@ def _qt_message_handler(msg_type, context, message):
     }
     level = level_map.get(msg_type, "UNKNOWN")
 
+    # DEBUG / INFO 只写日志，不能按 WARNING 处理（否则会触发弹窗）
+    if msg_type == QtMsgType.QtDebugMsg:
+        logger.debug(f"Qt {level}: {message}")
+        return
+    if msg_type == QtMsgType.QtInfoMsg:
+        logger.info(f"Qt {level}: {message}")
+        return
+
     # 过滤掉无关紧要的警告
     if msg_type == QtMsgType.QtWarningMsg:
         msg_lower = message.lower()
@@ -40,9 +48,19 @@ def _qt_message_handler(msg_type, context, message):
             "known incorrect srgb",
             "qt.svg.link",
             "qfont::setpointsize",  # 字体点大小<=0 的无害警告
+            "using qt multimedia with ffmpeg",  # 后端选择提示，纯信息
         ]
         if any(k in msg_lower for k in skip_keywords):
             return
+        logger.warning(f"Qt {level}: {message}")
+        return
+
+    if msg_type == QtMsgType.QtCriticalMsg:
+        logger.error(f"Qt {level}: {message}")
+        return
+    if msg_type == QtMsgType.QtFatalMsg:
+        logger.critical(f"Qt {level}: {message}")
+        return
 
     logger.warning(f"Qt {level}: {message}")
 

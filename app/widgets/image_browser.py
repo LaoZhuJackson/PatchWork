@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QSize, Signal
+from PySide6.QtGui import QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QPushButton,
@@ -14,6 +14,50 @@ from PySide6.QtWidgets import (
 
 from app.widgets.image_viewer import ImageViewer
 from app.widgets.thumbnail_list import ThumbnailList
+
+# 显示用解码上限：超过该边长的超大图按比例降采样解码后再显示，
+# 场景坐标仍按原图尺寸建立。<= 该边长的图片完全走原路径，画质不变。
+DISPLAY_MAX_DIM = 4096
+
+
+def _load_display_image(path: Path) -> tuple[QPixmap, tuple[int, int]] | None:
+    """读取用于显示的图片，返回 ``(pixmap, 原始尺寸)``。
+
+    超大图（长边 > DISPLAY_MAX_DIM）用 QImageReader 直接降采样解码，
+    避免整张 20k×20k 图解码进内存；带 90°/270° EXIF 旋转的图片回退
+    到完整读取，保证方向与原逻辑一致。
+    """
+    reader = QImageReader(str(path))
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if size.isValid() and not size.isEmpty():
+        orig_w, orig_h = size.width(), size.height()
+        if max(orig_w, orig_h) > DISPLAY_MAX_DIM:
+            try:
+                trans = reader.transformation()
+                value = getattr(trans, "value", trans)
+                # Qt6 中 bit 0x4 表示 90°/270° 旋转（会交换宽高）
+                dims_safe = (int(value) & 4) == 0
+            except Exception:  # noqa: BLE001
+                dims_safe = False
+            if dims_safe:
+                target = QSize(orig_w, orig_h).scaled(
+                    DISPLAY_MAX_DIM,
+                    DISPLAY_MAX_DIM,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                )
+                if target.isValid() and not target.isEmpty():
+                    reader.setScaledSize(target)
+                    image = reader.read()
+                    if not image.isNull():
+                        pixmap = QPixmap.fromImage(image)
+                        if not pixmap.isNull():
+                            return pixmap, (orig_w, orig_h)
+
+    pixmap = QPixmap(str(path))
+    if pixmap.isNull():
+        return None
+    return pixmap, (pixmap.width(), pixmap.height())
 
 NAV_BTN_STYLE = """
     QPushButton {
@@ -54,6 +98,8 @@ class ImageBrowser(QWidget):
 
         self._current_index: int = -1
         self._current_pixmap: QPixmap | None = None
+        # 当前图片的原始像素尺寸（pixmap 可能是为显示降采样后的版本）
+        self._current_image_size: tuple[int, int] = (0, 0)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -99,6 +145,7 @@ class ImageBrowser(QWidget):
         """加载图片列表，选中指定索引。路径为空则清空。"""
         self._current_index = -1
         self._current_pixmap = None
+        self._current_image_size = (0, 0)
 
         if not paths:
             self.thumb_list.clear()
@@ -109,6 +156,21 @@ class ImageBrowser(QWidget):
         self.thumb_list.set_images(paths)
         idx = max(0, min(select_index, len(paths) - 1))
         self._select(idx, emit=True)
+
+    def update_image_list(self, paths: list[Path], select_index: int = 0) -> None:
+        """只更新缩略图列表和当前索引，不重载大图、不发射 image_selected。
+
+        用于筛选/搜索：调用方需保证当前显示的大图仍在 ``paths`` 中，
+        并把它的新下标传入 ``select_index``，这样预览缩放不会被重置。
+        """
+        if not paths:
+            self.clear()
+            return
+        idx = max(0, min(select_index, len(paths) - 1))
+        self.thumb_list.set_images(paths)
+        self._current_index = idx
+        self.thumb_list.set_current_row(idx)
+        self._update_nav_buttons()
 
     def clear(self) -> None:
         self.set_images([])
@@ -132,6 +194,11 @@ class ImageBrowser(QWidget):
     @property
     def current_pixmap(self) -> QPixmap | None:
         return self._current_pixmap
+
+    @property
+    def image_size(self) -> tuple[int, int]:
+        """当前图片的原始 ``(width, height)``（不是显示 pixmap 的尺寸）。"""
+        return self._current_image_size
 
     @property
     def count(self) -> int:
@@ -160,14 +227,16 @@ class ImageBrowser(QWidget):
         if path is None or not path.exists():
             return
 
-        pixmap = QPixmap(str(path))
-        if pixmap.isNull():
+        loaded = _load_display_image(path)
+        if loaded is None:
             return
+        pixmap, orig_size = loaded
 
         self._current_index = idx
         self._current_pixmap = pixmap
+        self._current_image_size = orig_size
         self.thumb_list.set_current_row(idx)
-        self.viewer.set_image(pixmap)
+        self.viewer.set_image(pixmap, logical_size=orig_size)
         self._update_nav_buttons()
 
         if emit:
@@ -208,6 +277,9 @@ class ImageBrowser(QWidget):
             self.go_prev()
         elif event.key() == Qt.Key.Key_Right:
             self.go_next()
+        elif event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            # 编辑模式下支持删除选中标注；非编辑模式 viewer 会忽略
+            self.viewer.keyPressEvent(event)
         else:
             super().keyPressEvent(event)
 

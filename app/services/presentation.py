@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
+from app.utils.disk import check_disk_space
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -281,6 +282,14 @@ class PresentationService:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         logger.info("运行 PPT 命令: %s", subprocess.list2cmdline(command))
+
+        # 磁盘保护：PPT 工具会在工作区/输出目录写入文件
+        check_disk_space(request.workspace, action="运行 PPT 工具")
+        if operation == "build":
+            check_disk_space(
+                request.output_dir or request.workspace,
+                action="生成 PPT",
+            )
 
         try:
             completed = subprocess.run(

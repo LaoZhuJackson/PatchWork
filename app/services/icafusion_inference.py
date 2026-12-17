@@ -6,10 +6,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
 from PySide6.QtCore import QRectF
 
 from app.services.label_reader import get_color
+from app.utils.ml_boot import ensure_albumentations_shim
 
 # ── 延迟导入：外部在构造 ICAFusionEngine 时设置 icafusion_root ──
 _icafusion_imports: dict = {}
@@ -61,13 +61,14 @@ class ICAFusionEngine:
     """
 
     def __init__(self, icafusion_root: str) -> None:
+        ensure_albumentations_shim()
         self._icafusion_root = str(Path(icafusion_root).resolve())
         _ensure_imports(self._icafusion_root)
 
-        self._model: torch.nn.Module | None = None
+        self._model = None
         self._model_path: str = ""
         self._class_names: dict[int, str] = {}
-        self._device: torch.device | None = None
+        self._device = None
         self._stride: int = 32
         self._half: bool = False
 
@@ -146,6 +147,8 @@ class ICAFusionEngine:
         """
         if self._model is None:
             raise RuntimeError("模型未加载")
+
+        import torch
 
         _ensure_imports(self._icafusion_root)
         letterbox_fn = _icafusion_imports["letterbox"]

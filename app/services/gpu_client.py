@@ -7,8 +7,6 @@ from dataclasses import dataclass, field
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
-import paramiko
-
 
 @dataclass
 class GPUInfo:
@@ -104,6 +102,8 @@ def _ssh_exec(
         paramiko.AuthenticationException
         paramiko.SSHException
     """
+    import paramiko
+
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 

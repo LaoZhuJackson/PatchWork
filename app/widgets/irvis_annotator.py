@@ -340,8 +340,13 @@ class IRVISAnnotatorPanel(QWidget):
             return
 
         pair = self._state.current_pair
-        ir_orig = cv2.imread(str(pair.ir_path))
-        vis_orig = cv2.imread(str(pair.vis_path))
+        h_target = 720
+        ir_orig, self._ir_orig_h, self._ir_orig_w = _read_for_display(
+            str(pair.ir_path), h_target
+        )
+        vis_orig, self._vis_orig_h, self._vis_orig_w = _read_for_display(
+            str(pair.vis_path), h_target
+        )
 
         if ir_orig is None:
             error("读取失败", f"无法读取 IR 图像:\n{pair.ir_path}", self)
@@ -350,12 +355,7 @@ class IRVISAnnotatorPanel(QWidget):
             error("读取失败", f"无法读取 VIS 图像:\n{pair.vis_path}", self)
             return
 
-        # 记录原始尺寸和缩放比（用于坐标映射）
-        self._ir_orig_h, self._ir_orig_w = ir_orig.shape[:2]
-        self._vis_orig_h, self._vis_orig_w = vis_orig.shape[:2]
-
         # 统一高度 (720px) 便于并排对比
-        h_target = 720
         ir_img = _resize_to_height(ir_orig, h_target)
         vis_img = _resize_to_height(vis_orig, h_target)
         self._ir_scale = self._ir_orig_h / h_target
@@ -483,11 +483,16 @@ class IRVISAnnotatorPanel(QWidget):
         self._state._save_current()
 
         save_path = self.npz_browser.path.strip() or self._load_path
-        count = save_annotations(
-            save_path,
-            self._state.annotations,
-            self._state.pairs,
-        )
+        try:
+            count = save_annotations(
+                save_path,
+                self._state.annotations,
+                self._state.pairs,
+            )
+        except Exception as exc:
+            logger.exception("保存 IR-VIS 标注失败")
+            error("保存失败", str(exc), self)
+            return
         if count > 0:
             self._load_path = save_path
             InfoBar.success(
@@ -558,6 +563,36 @@ def _resize_to_height(img, h: int):
         return img
     w = int(img.shape[1] * h / img.shape[0])
     return cv2.resize(img, (w, h))
+
+
+def _read_for_display(path: str, target_h: int = 720):
+    """读取用于显示的图像，返回 ``(bgr, orig_h, orig_w)``。
+
+    只显示 720px 高时，大图用 OpenCV 的 REDUCED 标志让解码器直接降采样
+    （libjpeg 等支持），原始尺寸从文件头读取用于标注坐标映射。
+    """
+    orig_w = orig_h = 0
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            orig_w, orig_h = im.size
+    except Exception:  # noqa: BLE001
+        pass
+
+    flags = cv2.IMREAD_COLOR
+    if orig_h >= target_h * 4:
+        flags = cv2.IMREAD_REDUCED_COLOR_4
+    elif orig_h >= target_h * 2:
+        flags = cv2.IMREAD_REDUCED_COLOR_2
+
+    img = cv2.imread(path, flags)
+    if img is None and flags != cv2.IMREAD_COLOR:
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+    if img is None:
+        return None, 0, 0
+    if not orig_w or not orig_h:
+        orig_h, orig_w = img.shape[:2]
+    return img, int(orig_h), int(orig_w)
 
 
 def _cv_to_qpixmap(img) -> QPixmap:

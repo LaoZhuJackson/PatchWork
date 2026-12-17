@@ -21,6 +21,7 @@ from app.services.sahi_inference import SahiConfig, SahiInferenceService
 from app.widgets.path_browser import PathBrowser
 from app.services.label_reader import IMAGE_EXTS
 from app.utils.config import get_str, set_str, get_float, set_float, get_int, set_int, get_bool, set_bool
+from app.utils.disk import DiskGuard, atomic_write_text
 from app.utils.message import error, info
 from app.utils.worker import Worker
 from app.widgets.image_browser import ImageBrowser
@@ -54,7 +55,13 @@ class SahiFolderWorker(Worker):
         """返回 {"total": int, "annotations": dict[str, list[dict]]}"""
         total = len(self.image_paths)
         all_anns: dict[str, list[dict]] = {}
+        guard = (
+            DiskGuard(self.output_dir, action="保存 SAHI 推理结果")
+            if (self.save_vis or self.save_txt) else None
+        )
         for i, img_path in enumerate(self.image_paths):
+            if guard is not None:
+                guard.check()
             annotations = self.service.infer_image(img_path)
             all_anns[str(img_path)] = annotations
 
@@ -88,7 +95,7 @@ class SahiFolderWorker(Worker):
                 f"{rect.width():.6f} "
                 f"{rect.height():.6f}"
             )
-        path.write_text("\n".join(lines), encoding="utf-8")
+        atomic_write_text(path, "\n".join(lines), action="写入 SAHI 标签")
 
 
 class SahiInferPanel(QWidget):

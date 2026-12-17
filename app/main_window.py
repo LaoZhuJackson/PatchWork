@@ -11,34 +11,50 @@ from qfluentwidgets import (
 from qfluentwidgets import FluentIcon as FIF
 
 from app.utils.config import get_str, set_str
-from app.widgets.benchmark import BenchmarkPanel
-from app.widgets.callback_dump import CallbackDumpPanel
-from app.widgets.dataset_split import DatasetSplitPanel
-from app.widgets.export_onnx import ExportONNXPanel
-from app.widgets.framediff_dataset import FrameDiffDatasetPanel
-from app.widgets.gpu_monitor import GPUMonitorPanel
-from app.widgets.home_panel import HomePanel
-from app.widgets.image_synthesis import ImageSynthesisPanel
-from app.widgets.json_manager import JsonManagerPanel
-from app.widgets.label_preview import LabelPreviewPanel
-from app.widgets.model_infer import ModelInferPanel
-from app.widgets.ndjson_convert import NDJSONConvertPanel
-from app.widgets.open_vocab_detect import OpenVocabDetectPanel
-from app.widgets.presentation import PresentationPanel
-from app.widgets.sahi_infer import SahiInferPanel
-from app.widgets.video_extract import VideoExtractPanel
-from app.widgets.xanylabeling import XAnyLabelingPanel
-from app.widgets.pseudo_thermal import PseudoThermalPanel
-from app.widgets.irvis_annotator import IRVISAnnotatorPanel
-from app.widgets.icafusion_infer import ICAFusionInferPanel
-from app.widgets.icafusion_prepare import ICAFusionPreparePanel
-from app.widgets.sensenova_synth import SenseNovaSynthPanel
 
 from pathlib import Path
+import importlib
 
 _ICON_PATH = (
     Path(__file__).resolve().parent.parent / "resources" / "icon.svg"
 )
+
+# 面板模块路径：全部改为按需 import，避免启动时把 torch/ultralytics/sahi/cv2 等
+# 重依赖一起拉进来（LazyPage 只管“构造”，这里管“导入”）。
+_PANEL_SPECS: dict[str, tuple[str, str]] = {
+    "home": ("app.widgets.home_panel", "HomePanel"),
+    "callback_dump": ("app.widgets.callback_dump", "CallbackDumpPanel"),
+    "presentation": ("app.widgets.presentation", "PresentationPanel"),
+    "json_manager": ("app.widgets.json_manager", "JsonManagerPanel"),
+    "dataset_split": ("app.widgets.dataset_split", "DatasetSplitPanel"),
+    "gpu_monitor": ("app.widgets.gpu_monitor", "GPUMonitorPanel"),
+    "video_extract": ("app.widgets.video_extract", "VideoExtractPanel"),
+    "ndjson_convert": ("app.widgets.ndjson_convert", "NDJSONConvertPanel"),
+    "export_onnx": ("app.widgets.export_onnx", "ExportONNXPanel"),
+    "label_preview": ("app.widgets.label_preview", "LabelPreviewPanel"),
+    "xanylabeling": ("app.widgets.xanylabeling", "XAnyLabelingPanel"),
+    "tif_clip": ("app.widgets.tif_clip", "TifClipPanel"),
+    "image_synthesis": ("app.widgets.image_synthesis", "ImageSynthesisPanel"),
+    "model_infer": ("app.widgets.model_infer", "ModelInferPanel"),
+    "benchmark": ("app.widgets.benchmark", "BenchmarkPanel"),
+    "open_vocab_detect": ("app.widgets.open_vocab_detect", "OpenVocabDetectPanel"),
+    "framediff_dataset": ("app.widgets.framediff_dataset", "FrameDiffDatasetPanel"),
+    "irvis_annotator": ("app.widgets.irvis_annotator", "IRVISAnnotatorPanel"),
+    "icafusion_infer": ("app.widgets.icafusion_infer", "ICAFusionInferPanel"),
+    "icafusion_prepare": ("app.widgets.icafusion_prepare", "ICAFusionPreparePanel"),
+    "sahi_infer": ("app.widgets.sahi_infer", "SahiInferPanel"),
+    "pseudo_thermal": ("app.widgets.pseudo_thermal", "PseudoThermalPanel"),
+    "sensenova_synth": ("app.widgets.sensenova_synth", "SenseNovaSynthPanel"),
+    "sensenova_batch": ("app.widgets.sensenova_batch", "SenseNovaBatchPanel"),
+    "tts_preview": ("app.widgets.tts_preview", "TtsPreviewPanel"),
+}
+
+
+def _panel_class(name: str):
+    """按需导入并返回面板类。"""
+    module_name, class_name = _PANEL_SPECS[name]
+    module = importlib.import_module(module_name)
+    return getattr(module, class_name)
 
 
 class LazyPage(QWidget):
@@ -103,39 +119,44 @@ class MainWindow(FluentWindow):
         self.navigationInterface.setReturnButtonVisible(False)
         self.navigationInterface.setExpandWidth(160)
 
-        # 首页 + 轻量页立即构造；含模型/重任务的面板首访才构造（LazyPage 懒加载）
-        eager = {
-            "home": HomePanel,
-            "callback_dump": CallbackDumpPanel,
-            "presentation": PresentationPanel,
-            "json_manager": JsonManagerPanel,
-            "dataset_split": DatasetSplitPanel,
-            "gpu_monitor": GPUMonitorPanel,
-            "video_extract": VideoExtractPanel,
-            "ndjson_convert": NDJSONConvertPanel,
-            "export_onnx": ExportONNXPanel,
-            "label_preview": LabelPreviewPanel,
-            "xanylabeling": XAnyLabelingPanel,
-        }
-        lazy = {
-            "image_synthesis": ImageSynthesisPanel,
-            "model_infer": ModelInferPanel,
-            "benchmark": BenchmarkPanel,
-            "open_vocab_detect": OpenVocabDetectPanel,
-            "framediff_dataset": FrameDiffDatasetPanel,
-            "irvis_annotator": IRVISAnnotatorPanel,
-            "icafusion_infer": ICAFusionInferPanel,
-            "icafusion_prepare": ICAFusionPreparePanel,
-            "sahi_infer": SahiInferPanel,
-            "pseudo_thermal": PseudoThermalPanel,
-            "sensenova_synth": SenseNovaSynthPanel,
-        }
+        # 首页 + 轻量页立即构造；含模型/重任务/扫描目录的面板首访才构造（LazyPage 懒加载）
+        eager = [
+            "home",
+            "callback_dump",
+            "presentation",
+            "json_manager",
+            "gpu_monitor",
+            "video_extract",
+            "ndjson_convert",
+            "export_onnx",
+            "xanylabeling",
+        ]
+        lazy = [
+            "dataset_split",
+            "label_preview",
+            "tif_clip",
+            "image_synthesis",
+            "model_infer",
+            "benchmark",
+            "open_vocab_detect",
+            "framediff_dataset",
+            "irvis_annotator",
+            "icafusion_infer",
+            "icafusion_prepare",
+            "sahi_infer",
+            "pseudo_thermal",
+            "sensenova_synth",
+            "sensenova_batch",
+            "tts_preview",
+        ]
 
         self._placeholder: dict[str, QWidget] = {}
-        for name, cls in eager.items():
-            self._placeholder[name] = cls()
-        for name, cls in lazy.items():
-            self._placeholder[name] = LazyPage(cls, name)
+        for name in eager:
+            self._placeholder[name] = _panel_class(name)()
+        for name in lazy:
+            self._placeholder[name] = LazyPage(
+                lambda n=name: _panel_class(n)(), name
+            )
 
         for name, widget in self._placeholder.items():
             widget.setObjectName(name)
@@ -284,6 +305,21 @@ class MainWindow(FluentWindow):
         self.addSubInterface(
             self._placeholder["sensenova_synth"],
             FIF.EDIT, "AI 目标合成",
+            position=NavigationItemPosition.SCROLL,
+        )
+        self.addSubInterface(
+            self._placeholder["sensenova_batch"],
+            FIF.PLAY, "批量目标合成",
+            position=NavigationItemPosition.SCROLL,
+        )
+        self.addSubInterface(
+            self._placeholder["tif_clip"],
+            FIF.CUT, "TIF 裁剪",
+            position=NavigationItemPosition.SCROLL,
+        )
+        self.addSubInterface(
+            self._placeholder["tts_preview"],
+            FIF.MICROPHONE, "TTS 试听",
             position=NavigationItemPosition.SCROLL,
         )
 

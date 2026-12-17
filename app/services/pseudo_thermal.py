@@ -154,26 +154,30 @@ class PseudoThermalAug:
 
         cos(x * w + φ) 创建非线性的强度反转和纹理抑制,
         模拟热辐射图像的特征分布。
-        """
-        # 归一化到 [-0.5, 0.5]
-        x = gray.astype(np.float32) / 255.0 - 0.5
 
-        # 随机频率和相位
+        该变换只是 0..255 灰度值的纯函数，先对 256 个值算好 cos 与
+        归一化映射，再用 LUT 查表，结果与逐像素 float32 计算一致。
+        """
+        # 随机频率和相位（调用顺序与逐像素版本保持一致）
         phase = np.pi / 2 + self._rng.randn() * self.cfg.theta_r
         w = self.cfg.w0 + abs(self._rng.randn()) * self.cfg.wr
 
-        # 余弦变换
-        transformed = np.cos(x * w + phase)
+        # 预计算 256 项 LUT
+        levels = np.arange(256, dtype=np.float32)
+        x = levels / 255.0 - 0.5
+        lut = np.cos(x * w + phase)
 
-        # Min-Max 归一化回 [0, 255]
-        t_min = transformed.min()
-        t_max = transformed.max()
+        # min/max 只取决于图像中实际出现的灰度值
+        used = np.flatnonzero(np.bincount(gray.ravel(), minlength=256))
+        lut_used = lut[used]
+        t_min = lut_used.min()
+        t_max = lut_used.max()
         if t_max - t_min < 1e-8:
-            transformed = np.zeros_like(transformed)
-        else:
-            transformed = (transformed - t_min) / (t_max - t_min) * 255.0
+            return np.zeros_like(gray, dtype=np.uint8)
 
-        return transformed.clip(0, 255).astype(np.uint8)
+        lut_norm = (lut - t_min) / (t_max - t_min) * 255.0
+        lut_u8 = np.clip(lut_norm, 0, 255).astype(np.uint8)
+        return cv2.LUT(gray, lut_u8)
 
 
 # ═══════════════════════════════════════════════════════════════════════

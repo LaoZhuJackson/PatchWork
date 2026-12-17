@@ -5,7 +5,8 @@ import json
 import re
 from pathlib import Path
 
-import cv2
+from app.utils.disk import DiskGuard
+from app.utils.image_size import read_image_size
 
 SUPPORTED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
 
@@ -113,6 +114,7 @@ def generate_empty_json(
         {prefix: {total_images: int, created: int, skipped: int}}
     """
     result: dict[str, dict] = {}
+    guard = DiskGuard(target_dir, action="生成空 JSON 标注")
 
     for path in sorted(target_dir.iterdir()):
         if not path.is_file():
@@ -142,12 +144,12 @@ def generate_empty_json(
             info["skipped"] += 1
             continue
 
-        # 读取图片尺寸
-        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
-        if img is None:
+        # 读取图片尺寸（只读文件头，不整图解码）
+        size = read_image_size(path)
+        if size is None:
             info["skipped"] += 1
             continue
-        h, w = img.shape[:2]
+        w, h = size
 
         empty = {
             "version": version,
@@ -159,6 +161,7 @@ def generate_empty_json(
             "imageWidth": w,
             "description": "",
         }
+        guard.check()
         json_path.write_text(
             json.dumps(empty, ensure_ascii=False, indent=2),
             encoding="utf-8",

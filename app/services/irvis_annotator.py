@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from app.utils.disk import atomic_write_bytes
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -300,6 +301,6 @@ def save_annotations(
     # BytesIO 绕开 np.savez_compressed 在 Windows 上中文路径的 C 层 fopen 问题
     buf = io.BytesIO()
     np.savez_compressed(buf, **data)
-    path.write_bytes(buf.getvalue())
+    atomic_write_bytes(path, buf.getvalue(), action="保存 IR-VIS 标注")
     logger.info("保存 %d 帧标注 → %s", len(saved_frames), path)
     return len(saved_frames)

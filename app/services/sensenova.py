@@ -96,38 +96,145 @@ def draw_boxes(image: Image.Image, boxes, with_index: bool = False) -> Image.Ima
     return image
 
 
-def build_prompt(items: list[tuple[str, str]]) -> str:
+_CN_DIGITS = "零一二三四五六七八九"
+
+
+def _cn_ordinal(n: int) -> str:
+    """中文序数：1→一, 2→二, ...（>9 用阿拉伯数字）"""
+    if 1 <= n <= 9:
+        return _CN_DIGITS[n]
+    return str(n)
+
+
+def build_prompt(items: list, references=None) -> str:
     """四段式红框编辑提示词：定位 -> 内容 -> 框内约束 -> 移除红框+保持不变
 
-    items: list of (类别名, 内容描述)
+    items: 每个红框 (类别名, 内容描述[, 参考图路径或 None])
+    references: 去重参考图 [(类别名, 路径), ...]，将作为 images 数组第 2..N 张。
+        prompt 用「第 N 张图」序数引用，语义锚定外观，缓解语义漂移。
     移植自 YOLO-Synth 的 synth_layout.build_prompt
     """
-    if len(items) == 1:
-        _, desc = items[0]
-        return (f"在红框内生成{desc}。"
+    norm = [(it[0], it[1], it[2] if len(it) >= 3 else None) for it in items]
+    references = references or []
+    ord_map = {p: 2 + i for i, (_, p) in enumerate(references)}
+    ref_present = bool(references) and any(r is not None for _, _, r in norm)
+
+    header = ""
+    if ref_present:
+        scan = "；".join(
+            f"第{_cn_ordinal(i + 2)}张图是{label}的参考图"
+            for i, (label, _) in enumerate(references))
+        header = f"第一张图是需要编辑的图片。{scan}。"
+
+    def _ref_clause(ref: str | None, label: str) -> str:
+        # 参考子句里的对象名一律用类别名（如"压路机"），绝不用 JSON 原始 label
+        if ref and ref in ord_map:
+            return f"，外观特征参考第{_cn_ordinal(ord_map[ref])}张图中的{label}"
+        return ""
+
+    if len(norm) == 1:
+        _, desc, ref = norm[0]
+        return (f"{header}在红框内生成{desc}{_ref_clause(ref, norm[0][0])}。"
                 f"物体必须完全位于红框内部，不得超出红框边界。"
                 f"生成完成后移除红框。"
                 f"保持红框以外的背景、光照、色调与构图完全不变。")
+
     parts = "；".join(
-        f"在编号{i + 1}的红框内生成{desc}" for i, (_, desc) in enumerate(items))
-    return (f"图中共有{len(items)}个红框，每个红框左上角标有红色编号。{parts}。"
-            f"每个物体都必须完全位于各自红框内部，不得超出边界，物体之间不得互相遮挡错位。"
+        f"在编号{i + 1}的红框内生成{desc}{_ref_clause(ref, label)}"
+        for i, (label, desc, ref) in enumerate(norm))
+    return (f"{header}图中共有{len(norm)}个红框，每个红框左上角标有红色编号。{parts}。"
+            f"每个物体都必须完全位于各自红框内部，不得超出边界。"
             f"生成完成后移除所有红框和编号。"
-            f"保持红框以外的背景、光照、色调与构图完全不变。")
+            f"保持红框以外的所有内容完全不变。")
+
+
+def _load_rgb_image(image) -> Image.Image:
+    """路径 / ndarray / PIL Image → RGB PIL Image"""
+    if isinstance(image, (str, Path)):
+        return Image.open(image).convert("RGB")
+    if isinstance(image, np.ndarray):
+        return Image.fromarray(image).convert("RGB")
+    if isinstance(image, Image.Image):
+        return image.convert("RGB")
+    raise TypeError("image 需为 ndarray / PIL Image / 路径")
 
 
 def image_to_data_url(image: Image.Image) -> str:
-    """PIL 图 -> base64 data-URL（RGB PNG）"""
+    """PIL 图 -> base64 data-URL（RGB PNG；超 10MB 上限自动换 JPEG 压缩）"""
     image = image.convert("RGB")
     buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    # compress_level=1 编码速度远快于默认 6，仍然是无损 PNG；
+    # 若超过 API 上限，再按原默认压缩级别确认一次（保持与原实现一致的
+    # 体积判定），仍超限才回退到 JPEG。
+    image.save(buf, format="PNG", compress_level=1)
+    mime = "png"
+    if buf.tell() > 9_500_000:   # API 上限 10MB
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        if buf.tell() > 9_500_000:
+            mime = "jpeg"
+            buf = io.BytesIO()
+            image.save(buf, format="JPEG", quality=92)
+    return f"data:image/{mime};base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _normalize_for_api(image: Image.Image, boxes):
+    """把输入图归一化到 API 的输入约束（宽高 ∈ [256,4096]、宽高比 ≤ 2:1）。
+
+    超限处理（内容不丢失）：
+      - 边长 > 4096 或 < 256：等比缩放到约束内
+      - 宽高比 > 2:1：letterbox 补灰边（补在短边方向）
+    返回 (归一化画布 PIL, 变换后的框坐标, 变换参数 dict)
+    """
+    orig_w, orig_h = image.size
+    boxes = list(boxes or [])
+
+    # 1) 等比缩放：长边 ≤ 4096，短边 ≥ 256
+    scale = min(1.0, 4096 / orig_w, 4096 / orig_h)
+    if min(orig_w, orig_h) * scale < 256:
+        scale = 256 / min(orig_w, orig_h)
+    nw = max(256, int(round(orig_w * scale)))
+    nh = max(256, int(round(orig_h * scale)))
+    sx, sy = nw / orig_w, nh / orig_h
+
+    # 2) 宽高比 > 2:1 → 短边方向 letterbox 补灰边
+    pad_left = pad_top = 0
+    if nw > 2 * nh:
+        canvas_w, canvas_h = nw, max(nh, int(round(nw / 2)))
+        pad_total = canvas_h - nh
+        pad_top = pad_total // 2
+    elif nh > 2 * nw:
+        canvas_w, canvas_h = max(nw, int(round(nh / 2))), nh
+        pad_total = canvas_w - nw
+        pad_left = pad_total // 2
+    else:
+        canvas_w, canvas_h = nw, nh
+
+    # 3) 缩放内容并贴到画布
+    content = image.resize((nw, nh), Image.LANCZOS)
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (128, 128, 128))
+    canvas.paste(content, (pad_left, pad_top))
+
+    # 4) 框坐标换算到画布
+    norm_boxes = [
+        (int(round(x1 * sx)) + pad_left, int(round(y1 * sy)) + pad_top,
+         int(round(x2 * sx)) + pad_left, int(round(y2 * sy)) + pad_top)
+        for (x1, y1, x2, y2) in boxes
+    ]
+    tf = {
+        "orig_w": orig_w, "orig_h": orig_h,
+        "nw": nw, "nh": nh,
+        "canvas_w": canvas_w, "canvas_h": canvas_h,
+        "pad_left": pad_left, "pad_top": pad_top,
+    }
+    return canvas, norm_boxes, tf
 
 
 def edit_image(
     image,
     prompt: str,
     boxes=None,
+    references=None,
     api_key: str = "",
     model: str = DEFAULT_MODEL,
     keep_size: bool = True,
@@ -141,34 +248,38 @@ def edit_image(
         image: 输入图（RGB ndarray / PIL Image / 文件路径）
         prompt: 编辑提示词
         boxes: list of (x1,y1,x2,y2) 像素坐标；多框时自动画红色编号
+        references: 参考图列表（路径/ndarray/PIL），作为 images 数组第 2..N 张，
+            prompt 里用「第 N 张图」序数引用；每张会归一化到 API 输入约束
         keep_size: True=传最近 32 倍数尺寸并在返回后精确回原分辨率；
                    False=用 "auto"（模型会放大，不保证同分辨率）
         meta: {http_status, size_used, elapsed_s, response}
     """
-    if isinstance(image, (str, Path)):
-        image = Image.open(image).convert("RGB")
-    elif isinstance(image, np.ndarray):
-        image = Image.fromarray(image).convert("RGB")
-    elif not isinstance(image, Image.Image):
-        raise TypeError("image 需为 ndarray / PIL Image / 路径")
-
+    image = _load_rgb_image(image)
     orig_w, orig_h = image.size
 
-    # 1) 画红框（在副本上，不影响原图）
-    if boxes:
-        draw_boxes(image, boxes, with_index=len(boxes) > 1)
+    # 1) 归一化到 API 输入约束（缩放 + letterbox），并把框坐标换算到画布
+    canvas, norm_boxes, tf = _normalize_for_api(image, boxes or [])
+    canvas_w, canvas_h = tf["canvas_w"], tf["canvas_h"]
 
-    # 2) 尺寸
+    # 2) 画红框（画布副本）
+    if norm_boxes:
+        draw_boxes(canvas, norm_boxes, with_index=len(norm_boxes) > 1)
+
+    # 3) 尺寸
     if keep_size:
-        size_w, size_h = nearest_valid_size(orig_w, orig_h)
+        size_w, size_h = nearest_valid_size(canvas_w, canvas_h)
         size = f"{size_w}x{size_h}"
     else:
         size = "auto"
 
-    # 3) 请求
+    # 4) 请求：images 数组 = [目标画布] + 参考图（参考图逐张归一化到输入约束）
+    images = [{"image_url": image_to_data_url(canvas)}]
+    for ref in (references or []):
+        ref_canvas, _, _ = _normalize_for_api(_load_rgb_image(ref), [])
+        images.append({"image_url": image_to_data_url(ref_canvas)})
     payload = {
         "model": model,
-        "images": [{"image_url": image_to_data_url(image)}],
+        "images": images,
         "prompt": prompt,
         "n": 1,
         "size": size,
@@ -193,7 +304,7 @@ def edit_image(
             err = {"raw": resp.text[:500]}
         raise RuntimeError(
             f"接口返回 {resp.status_code}: {err}\n"
-            f"提示：检查 API Key 是否正确、model 名是否可用。")
+            f"提示：检查 API Key 是否正确、model 名是否可用、图片是否超长/超宽。")
 
     data = resp.json()
     item = (data.get("data") or [{}])[0]
@@ -209,8 +320,12 @@ def edit_image(
 
     meta["response"] = data
 
-    # 4) keep_size：精确回原分辨率
-    if keep_size and (out.size != (orig_w, orig_h)):
+    # 5) 去补边（两种模式都去，避免返回图带灰边），keep_size 再精确回原分辨率
+    pad_l, pad_t = tf["pad_left"], tf["pad_top"]
+    if pad_l or pad_t:
+        out = out.resize((canvas_w, canvas_h), Image.LANCZOS)
+        out = out.crop((pad_l, pad_t, pad_l + tf["nw"], pad_t + tf["nh"]))
+    if keep_size and out.size != (orig_w, orig_h):
         out = out.resize((orig_w, orig_h), Image.LANCZOS)
 
     return np.asarray(out), meta

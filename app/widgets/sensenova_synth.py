@@ -35,10 +35,12 @@ from app.services.sensenova_export import (
 from app.utils.config import (
     get_bool, get_str, get_int, set_bool, set_str, set_int,
 )
+from app.utils.disk import DiskSpaceError, check_disk_space
 from app.utils.logger import get_logger
-from app.utils.message import error, info, warning
+from app.utils.message import error, info, warning, confirm
 from app.utils.worker import Worker
 from app.widgets.image_browser import ImageBrowser
+from app.widgets.image_viewer import ImageViewer
 from app.widgets.path_browser import PathBrowser
 
 logger = get_logger(__name__)
@@ -61,6 +63,7 @@ class SynthWorker(Worker):
     def do_work(self):
         out, meta = edit_image(
             self.img_path, self.prompt, boxes=self.boxes,
+            references=self.cfg.get("references") or [],
             api_key=self.cfg.get("api_key", ""),
             model=self.cfg.get("model", ""),
             keep_size=self.cfg.get("keep_size", True),
@@ -87,7 +90,6 @@ class SenseNovaSynthPanel(QWidget):
         self._orig_path: Path | None = None
         self._orig_size = (0, 0)         # (w, h) 原图像素
         self._result_np: np.ndarray | None = None
-        self._showing_result = False
         self._worker: SynthWorker | None = None
         self._records: dict[str, dict] = {}   # stem -> record（累计，供导出）
         self._result_pixmap: QPixmap | None = None
@@ -123,76 +125,100 @@ class SenseNovaSynthPanel(QWidget):
         self.browser.viewer.rect_drawn.connect(self._on_rect_drawn)
         layout.addWidget(self.browser, 1)
 
-        # ---- 类别定义 ----
-        layout.addWidget(StrongBodyLabel("② 类别定义 (id/name/prompt/detector_class)"))
+        # ---- 类别定义 + 画框（同一行，压缩纵向长度） ----
+        mid_row = QHBoxLayout()
+        mid_row.setSpacing(12)
+
         cls_card = CardWidget()
         cls_layout = QVBoxLayout(cls_card)
-        self.classes_text = PlainTextEdit()
-        self.classes_text.setPlaceholderText(
-            '[{"id": 0, "name": "光伏面板裂缝", '
-            '"prompt": "在光伏面板上生成细长的裂缝，符合自然光伏板会产生的裂缝", '
-            '"detector_class": "crack"}]')
-        self.classes_text.setMinimumHeight(150)
-        cls_layout.addWidget(self.classes_text)
+        cls_layout.addWidget(StrongBodyLabel("② 类别定义（填好点保存，JSON 自动生成）"))
+        cls_form = QFormLayout()
+        self.cls_id_spin = SpinBox()
+        self.cls_id_spin.setRange(0, 9999)
+        self.cls_name_edit = LineEdit()
+        self.cls_prompt_edit = PlainTextEdit()
+        self.cls_prompt_edit.setMinimumHeight(58)
+        self.cls_prompt_edit.setPlaceholderText("例如：在光伏面板上生成细长的裂缝，符合自然光伏板会产生的裂缝")
+        self.cls_detector_edit = LineEdit()
+        self.cls_detector_edit.setPlaceholderText("检测器里的类别名（如 crack）")
+        self.cls_ref_browser = PathBrowser(
+            label="", mode="file",
+            file_filter="Images (*.png *.jpg *.jpeg *.webp);;All Files (*)",
+            placeholder="参考图（可选，缓解语义漂移）",
+        )
+        cls_form.addRow(BodyLabel("ID:"), self.cls_id_spin)
+        cls_form.addRow(BodyLabel("名称:"), self.cls_name_edit)
+        cls_form.addRow(BodyLabel("生成提示词:"), self.cls_prompt_edit)
+        cls_form.addRow(BodyLabel("检测类别名:"), self.cls_detector_edit)
+        cls_form.addRow(BodyLabel("参考图:"), self.cls_ref_browser)
+        cls_layout.addLayout(cls_form)
 
-        cls_row = QHBoxLayout()
-        self.load_demo_btn = PushButton("加载示例")
-        self.load_demo_btn.clicked.connect(self._on_load_demo)
-        cls_row.addWidget(self.load_demo_btn)
-        self.apply_cls_btn = PushButton("应用类别")
-        self.apply_cls_btn.clicked.connect(self._on_apply_classes)
-        cls_row.addWidget(self.apply_cls_btn)
-        cls_row.addStretch()
-        cls_row.addWidget(BodyLabel("当前类别:"))
+        cls_btns = QHBoxLayout()
+        # self.load_demo_btn = PushButton("加载示例")
+        # self.load_demo_btn.clicked.connect(self._on_load_demo)
+        # cls_btns.addWidget(self.load_demo_btn)
+        self.save_cls_btn = PrimaryPushButton("保存当前类别")
+        self.save_cls_btn.setToolTip("名称与已有类别相同=修改；名称是新的=新增")
+        self.save_cls_btn.clicked.connect(self._on_save_class)
+        cls_btns.addWidget(self.save_cls_btn)
+        self.del_cls_btn = PushButton("删除")
+        self.del_cls_btn.clicked.connect(self._on_delete_class)
+        cls_btns.addWidget(self.del_cls_btn)
+        cls_btns.addStretch()
+        cls_btns.addWidget(BodyLabel("当前类别:"))
         self.class_combo = ComboBox()
-        self.class_combo.setMinimumWidth(160)
-        cls_row.addWidget(self.class_combo)
-        cls_layout.addLayout(cls_row)
-        layout.addWidget(cls_card)
+        # self.class_combo.setMinimumWidth(130)
+        cls_btns.addWidget(self.class_combo)
+        cls_layout.addLayout(cls_btns)
+        mid_row.addWidget(cls_card, 1)
 
-        # ---- 画框 ----
-        layout.addWidget(StrongBodyLabel("③ 画框 (选中类别后持续生效，直到手动切换)"))
         draw_card = CardWidget()
         draw_layout = QVBoxLayout(draw_card)
+        draw_layout.addWidget(StrongBodyLabel("③ 画框 (切换类别后单框自动跟随)"))
         draw_row = QHBoxLayout()
         self.draw_toggle = ToggleButton("画框模式")
         self.draw_toggle.setChecked(False)
         self.draw_toggle.toggled.connect(self._on_draw_toggled)
         draw_row.addWidget(self.draw_toggle)
-        draw_row.addWidget(BodyLabel("开启后左键拖拽画框，中键平移，滚轮缩放"))
+        draw_row.addWidget(BodyLabel("左键拖拽画框"))
         draw_row.addStretch()
         self.box_count_label = BodyLabel("本图框数: 0")
         draw_row.addWidget(self.box_count_label)
         draw_layout.addLayout(draw_row)
 
         self.box_list = ListWidget()
-        self.box_list.setMinimumHeight(110)
-        draw_layout.addWidget(self.box_list)
+        self.box_list.setMinimumHeight(150)
+        draw_layout.addWidget(self.box_list, 1)
 
         box_btns = QHBoxLayout()
-        self.undo_btn = PushButton("撤销最后一框")
+        self.undo_btn = PushButton("撤销")
         self.undo_btn.clicked.connect(self._on_undo_box)
         box_btns.addWidget(self.undo_btn)
-        self.del_btn = PushButton("删除选中")
+        self.relabel_btn = PushButton("设为当前类别")
+        self.relabel_btn.setToolTip("把选中的框类别改为当前类别（多框时用；单框会自动跟随）")
+        self.relabel_btn.clicked.connect(self._on_relabel_selected)
+        box_btns.addWidget(self.relabel_btn)
+        self.del_btn = PushButton("删除")
         self.del_btn.clicked.connect(self._on_del_box)
         box_btns.addWidget(self.del_btn)
-        self.clear_btn = PushButton("清空本图框")
+        self.clear_btn = PushButton("清空")
         self.clear_btn.clicked.connect(self._on_clear_boxes)
         box_btns.addWidget(self.clear_btn)
         box_btns.addStretch()
         draw_layout.addLayout(box_btns)
-        layout.addWidget(draw_card)
+        mid_row.addWidget(draw_card, 1)
+
+        layout.addLayout(mid_row)
 
         # ---- 生成 ----
         layout.addWidget(StrongBodyLabel("④ 生成"))
         gen_card = CardWidget()
         gen_layout = QVBoxLayout(gen_card)
-        self.auto_append_chk = CheckBox("自动拼接红框约束提示词（物体在框内/移除红框/保持框外不变）")
+        self.auto_append_chk = CheckBox("自动拼接红框约束提示词（仍可直接编辑，最终以框内文本为准）")
         self.auto_append_chk.setChecked(True)
         gen_layout.addWidget(self.auto_append_chk)
         self.prompt_text = PlainTextEdit()
-        self.prompt_text.setReadOnly(True)
-        self.prompt_text.setPlaceholderText("提示词预览（随框和类别自动生成）")
+        self.prompt_text.setPlaceholderText("提示词（自动拼接后可手动修改，发送时以此为准）")
         self.prompt_text.setMinimumHeight(90)
         gen_layout.addWidget(self.prompt_text)
 
@@ -208,20 +234,21 @@ class SenseNovaSynthPanel(QWidget):
         gen_layout.addWidget(self.progress)
         layout.addWidget(gen_card)
 
-        # ---- 结果查看与保存 ----
+        # ---- 结果展示与保存（独立 viewer，无需来回滚动） ----
         layout.addWidget(StrongBodyLabel("⑤ 结果"))
         res_card = CardWidget()
-        res_layout = QHBoxLayout(res_card)
-        self.result_toggle = ToggleButton("显示生成结果")
-        self.result_toggle.setChecked(False)
-        self.result_toggle.toggled.connect(self._on_result_toggled)
-        res_layout.addWidget(self.result_toggle)
+        res_layout = QVBoxLayout(res_card)
+        res_row = QHBoxLayout()
         self.save_btn = PushButton("保存当前结果")
         self.save_btn.clicked.connect(self._on_save_result)
-        res_layout.addWidget(self.save_btn)
-        res_layout.addStretch()
+        res_row.addWidget(self.save_btn)
+        res_row.addStretch()
         self.res_meta = BodyLabel("")
-        res_layout.addWidget(self.res_meta)
+        res_row.addWidget(self.res_meta)
+        res_layout.addLayout(res_row)
+        self.result_viewer = ImageViewer()
+        self.result_viewer.setMinimumHeight(260)
+        res_layout.addWidget(self.result_viewer, 1)
         layout.addWidget(res_card)
 
         # ---- 导出 ----
@@ -283,7 +310,7 @@ class SenseNovaSynthPanel(QWidget):
 
     def _on_dir_changed(self, _: str) -> None:
         path = self.img_browser.path.strip()
-        if not path:
+        if not path or not Path(path).is_dir():
             return
         images = sorted(
             f for f in Path(path).iterdir()
@@ -297,27 +324,95 @@ class SenseNovaSynthPanel(QWidget):
     # ── 类别 ──
 
     def _on_load_demo(self) -> None:
-        self.classes_text.setPlainText(
-            json.dumps(DEFAULT_CLASSES, ensure_ascii=False, indent=2))
-
-    def _on_apply_classes(self) -> None:
-        try:
-            classes = json.loads(self.classes_text.toPlainText())
-        except json.JSONDecodeError as e:
-            warning("类别 JSON 解析失败", str(e), self)
-            return
-        if not isinstance(classes, list) or not classes:
-            warning("类别不能为空", "至少需要一个类别。", self)
-            return
-        for c in classes:
-            c.setdefault("id", 0)
-            c.setdefault("name", "class")
-            c.setdefault("prompt", c["name"])
-            c.setdefault("detector_class", c["name"])
-        self._classes = classes
+        """加载示例类别进模型 + 下拉 + 表单"""
+        self._classes = [dict(c) for c in DEFAULT_CLASSES]
         self._refresh_class_combo()
-        set_str("sensenova_classes_json", self.classes_text.toPlainText())
-        info("类别已应用", f"共 {len(classes)} 个类别。", self)
+        self._load_class_into_form(self._current_class())
+        self._persist_classes()
+        info("已加载示例", f"示例类别 {len(self._classes)} 个。", self)
+
+    def _load_class_into_form(self, cls: dict | None) -> None:
+        """把某类别加载进表单；None=清空为新类别（ID 自动分配下一个）"""
+        if cls is None:
+            self.cls_id_spin.setValue(self._next_class_id())
+            self.cls_name_edit.setText("")
+            self.cls_prompt_edit.setPlainText("")
+            self.cls_detector_edit.setText("")
+            self.cls_ref_browser.path = ""
+            return
+        self.cls_id_spin.setValue(int(cls.get("id", 0)))
+        self.cls_name_edit.setText(cls.get("name", ""))
+        self.cls_prompt_edit.setPlainText(cls.get("prompt", cls.get("name", "")))
+        self.cls_detector_edit.setText(cls.get("detector_class", ""))
+        self.cls_ref_browser.path = cls.get("reference", "")
+
+    def _next_class_id(self) -> int:
+        ids = [int(c.get("id", 0)) for c in self._classes]
+        return (max(ids) + 1) if ids else 0
+
+    def _persist_classes(self) -> None:
+        set_str("sensenova_classes_json",
+                json.dumps(self._classes, ensure_ascii=False))
+
+    def _on_save_class(self) -> None:
+        """把表单内容保存为类别：名称相同=更新，否则新增。JSON 由后端拼接"""
+        name = self.cls_name_edit.text().strip()
+        if not name:
+            warning("名称不能为空", "请填写类别名称。", self)
+            return
+        prompt = self.cls_prompt_edit.toPlainText().strip() or name
+        detector = self.cls_detector_edit.text().strip() or name
+        reference = self.cls_ref_browser.path.strip()
+        cls_id = self.cls_id_spin.value()
+
+        for c in self._classes:
+            if c["name"] == name:
+                c["id"] = cls_id
+                c["prompt"] = prompt
+                c["detector_class"] = detector
+                c["reference"] = reference
+                self._refresh_class_combo()
+                self._load_class_into_form(c)
+                self._persist_classes()
+                self._update_prompt()
+                info("已更新", f"类别「{name}」已更新。", self)
+                return
+
+        # 新增：ID 冲突则自动顺延
+        used = {int(c.get("id", 0)) for c in self._classes}
+        if cls_id in used:
+            cls_id = self._next_class_id()
+        self._classes.append({
+            "id": cls_id, "name": name,
+            "prompt": prompt, "detector_class": detector,
+            "reference": reference,
+        })
+        self._refresh_class_combo()
+        # 下拉选中刚保存的新类别
+        idx = self.class_combo.findText(name)
+        self.class_combo.blockSignals(True)
+        self.class_combo.setCurrentIndex(idx)
+        self.class_combo.blockSignals(False)
+        self._load_class_into_form(self._classes[-1])
+        self._persist_classes()
+        self._update_prompt()
+        info("已保存", f"新类别「{name}」已添加 (id={cls_id})。", self)
+
+    def _on_delete_class(self) -> None:
+        name = self.class_combo.currentText()
+        if not name:
+            return
+        idx = next((i for i, c in enumerate(self._classes)
+                    if c["name"] == name), None)
+        if idx is None:
+            return
+        if not confirm("删除类别", f"删除类别「{name}」？\n已画框会保留原标签不变。", self):
+            return
+        del self._classes[idx]
+        self._refresh_class_combo()
+        self._load_class_into_form(self._current_class())
+        self._persist_classes()
+        info("已删除", f"类别「{name}」已删除。", self)
 
     def _refresh_class_combo(self) -> None:
         """重建类别下拉；尽量保持当前选中（类别保持逻辑的载体）"""
@@ -342,15 +437,13 @@ class SenseNovaSynthPanel(QWidget):
     # ── 画框 ──
 
     def _on_draw_toggled(self, checked: bool) -> None:
-        # 画框必须在原图上：若当前显示的是生成结果，先切回原图
-        if checked and self._showing_result:
-            self.result_toggle.setChecked(False)
+        # 画框永远作用于上方原图 viewer（结果在⑤独立展示，不冲突）
         self.browser.viewer.set_interaction_mode("draw" if checked else "pan")
 
     def _on_rect_drawn(self, rect: QRectF) -> None:
         cls = self._current_class()
         if cls is None:
-            warning("未定义类别", "请先在②中定义并应用类别。", self)
+            warning("未定义类别", "请先在②中定义并保存一个类别。", self)
             return
         self._boxes.append({
             "rect": rect,
@@ -377,16 +470,54 @@ class SenseNovaSynthPanel(QWidget):
 
     def _refresh_boxes(self) -> None:
         """重绘叠加层 + 框列表 + 提示词"""
-        if not self._showing_result:
-            self._draw_overlays()
+        self._draw_overlays()
         self.box_list.clear()
         for i, b in enumerate(self._boxes):
             r = b["rect"]
             self.box_list.addItem(
                 f"{i + 1}. {b['cls_name']}  ({r.x():.0f},{r.y():.0f},"
                 f"{r.width():.0f}x{r.height():.0f})")
+        # 自动选中最后一框，便于"设为当前类别"
+        if self._boxes:
+            self.box_list.setCurrentRow(len(self._boxes) - 1)
         self.box_count_label.setText(f"本图框数: {len(self._boxes)}")
         self._update_prompt()
+
+    def _on_relabel_selected(self) -> None:
+        """把选中的框类别改为当前类别（多框时用；单框自动跟随）"""
+        row = self.box_list.currentRow()
+        if 0 <= row < len(self._boxes):
+            self._relabel_box(row)
+            info("已改类别",
+                 f"框 {row + 1} 已改为「{self._current_class()['name']}」。",
+                 self)
+        else:
+            warning("未选中框", "请先在框列表中选中一个框。", self)
+
+    def _relabel_box(self, row: int) -> None:
+        cls = self._current_class()
+        if cls is None:
+            return
+        self._boxes[row]["cls_id"] = cls["id"]
+        self._boxes[row]["cls_name"] = cls["name"]
+        self._refresh_boxes()
+
+    def _on_class_selected(self, name: str) -> None:
+        """下拉选中某类别：
+        1) 把该类别的信息加载进左侧表单
+        2) 框跟随逻辑（单框自动改类别；多框改选中框）
+        """
+        self._load_class_into_form(self._current_class())
+        if not self._classes or not self._boxes:
+            return
+        if len(self._boxes) == 1:
+            self._relabel_box(0)
+        else:
+            row = self.box_list.currentRow()
+            if 0 <= row < len(self._boxes):
+                self._relabel_box(row)
+            else:
+                self._update_prompt()
 
     def _draw_overlays(self) -> None:
         viewer = self.browser.viewer
@@ -397,23 +528,37 @@ class SenseNovaSynthPanel(QWidget):
 
     # ── 提示词 ──
 
-    def _class_prompt(self, cls_name: str) -> str:
+    def _class_by_name(self, cls_name: str) -> dict | None:
         for c in self._classes:
             if c["name"] == cls_name:
-                return c.get("prompt") or cls_name
-        return cls_name
+                return c
+        return None
+
+    def _class_prompt(self, cls_name: str) -> str:
+        cls = self._class_by_name(cls_name)
+        return cls.get("prompt") if cls else cls_name
+
+    def _build_prompt_text(self) -> str:
+        """按当前框和类别实时生成提示词（含参考图；不依赖可能过期的预览文本）"""
+        if not self._boxes:
+            return ""
+        items, refs, seen = [], [], set()
+        for b in self._boxes:
+            cls = self._class_by_name(b["cls_name"])
+            desc = cls.get("prompt") if cls else b["cls_name"]
+            ref = (cls or {}).get("reference", "")
+            if ref and not Path(ref).exists():
+                ref = ""
+            items.append((b["cls_name"], desc, ref or None))
+            if ref and ref not in seen:
+                seen.add(ref)
+                refs.append((b["cls_name"], ref))
+        if self.auto_append_chk.isChecked():
+            return build_prompt(items, refs)
+        return "；".join(f"在红框内生成{desc}" for _, desc, _ in items)
 
     def _update_prompt(self) -> None:
-        if not self._boxes:
-            self.prompt_text.setPlainText("")
-            return
-        items = [(b["cls_name"], self._class_prompt(b["cls_name"]))
-                 for b in self._boxes]
-        if self.auto_append_chk.isChecked():
-            prompt = build_prompt(items)
-        else:
-            prompt = "；".join(f"在红框内生成{desc}" for _, desc in items)
-        self.prompt_text.setPlainText(prompt)
+        self.prompt_text.setPlainText(self._build_prompt_text())
 
     def _on_auto_append_changed(self) -> None:
         self._update_prompt()
@@ -423,13 +568,18 @@ class SenseNovaSynthPanel(QWidget):
     def _on_image_selected(self, idx: int, path: Path) -> None:
         self._orig_path = path
         pixmap = self.browser.current_pixmap
-        self._orig_size = (pixmap.width(), pixmap.height()) if pixmap else (0, 0)
+        if pixmap is not None and not pixmap.isNull():
+            iw, ih = self.browser.image_size
+            if iw > 0 and ih > 0:
+                self._orig_size = (iw, ih)
+            else:
+                self._orig_size = (pixmap.width(), pixmap.height())
+        else:
+            self._orig_size = (0, 0)
         self._boxes = []
         self._result_np = None
         self._result_pixmap = None
-        self._showing_result = False
-        self.result_toggle.setChecked(False)
-        self.result_toggle.setText("显示生成结果")
+        self.result_viewer.set_image(None)
         self.res_meta.setText("")
         self._refresh_boxes()
 
@@ -451,13 +601,24 @@ class SenseNovaSynthPanel(QWidget):
         if self._worker is not None and self._worker.isRunning():
             return
 
-        prompt = self.prompt_text.toPlainText().strip()
+        prompt = self.prompt_text.toPlainText().strip()  # 以最终编辑文本为准
+        if not prompt:
+            warning("提示词为空", "请在④中填写或勾选自动拼接生成提示词。", self)
+            return
         boxes_xyxy = [
             (int(b["rect"].x()), int(b["rect"].y()),
              int(b["rect"].x() + b["rect"].width()),
              int(b["rect"].y() + b["rect"].height()))
             for b in self._boxes
         ]
+        # 参考图（各框类别的 reference，去重）
+        ref_paths, seen = [], set()
+        for b in self._boxes:
+            cls = self._class_by_name(b["cls_name"])
+            ref = (cls or {}).get("reference", "")
+            if ref and Path(ref).exists() and ref not in seen:
+                seen.add(ref)
+                ref_paths.append(ref)
         cfg = {
             "api_key": api_key,
             "model": self.model_edit.text().strip() or "sensenova-u1.5-lite",
@@ -465,6 +626,7 @@ class SenseNovaSynthPanel(QWidget):
             "watermark": self.watermark_chk.isChecked(),
             "prompt_extend": self.extend_chk.isChecked(),
             "timeout": self.timeout_spin.value(),
+            "references": ref_paths,
         }
 
         self._set_gen_busy(True)
@@ -490,33 +652,21 @@ class SenseNovaSynthPanel(QWidget):
         if meta.get("size_used") != "auto" and out.shape[1] != w:
             logger.warning("输出尺寸 %s != 输入 %s，已按原图缩放",
                            out.shape[1], w)
-        self._showing_result = True
-        self.result_toggle.setChecked(True)
-        self.result_toggle.setText("显示生成结果")
+        self.result_viewer.set_image(self._result_pixmap)
         self.res_meta.setText(
             f"HTTP {meta.get('http_status')} | {meta.get('size_used')} | "
             f"{meta.get('elapsed_s')}s")
         info("生成完成",
              f"接口 {meta.get('size_used')}，用时 {meta.get('elapsed_s')}s。"
-             f"用⑤切换原图/结果查看。", self)
+             f"结果已显示在⑤。", self)
+        self.gen_status.setText("已完成")
 
     def _on_gen_error(self, err: str) -> None:
         self._set_gen_busy(False)
         self.gen_status.setText("生成失败")
         error("生成失败", err, self)
 
-    # ── 结果切换 / 保存 ──
-
-    def _on_result_toggled(self, checked: bool) -> None:
-        if checked and self._result_pixmap is not None:
-            self.browser.viewer.set_image(self._result_pixmap)
-            self._showing_result = True
-            self.result_toggle.setText("显示生成结果")
-        else:
-            self.browser.viewer.set_image(self.browser.current_pixmap)
-            self._showing_result = False
-            self.result_toggle.setText("显示生成结果")
-            self._draw_overlays()
+    # ── 保存结果 ──
 
     def _on_save_result(self) -> None:
         if self._result_np is None:
@@ -533,6 +683,15 @@ class SenseNovaSynthPanel(QWidget):
         img_dir.mkdir(parents=True, exist_ok=True)
         stem = self._orig_path.stem
         result_name = f"{stem}.png"
+        try:
+            check_disk_space(
+                img_dir / result_name,
+                int(self._result_np.nbytes),
+                action="保存合成结果图片",
+            )
+        except DiskSpaceError as exc:
+            error("磁盘空间不足", str(exc), self)
+            return
         Image.fromarray(self._result_np).save(img_dir / result_name)
 
         w, h = self._orig_size
@@ -569,13 +728,21 @@ class SenseNovaSynthPanel(QWidget):
 
         records = list(self._records.values())
         msgs = []
-        if self.yolo_chk.isChecked():
-            r = export_yolo(records, export_dir)
-            msgs.append(f"YOLO: {r['labels']} 个 label + data.yaml")
-        if self.xal_chk.isChecked():
-            version = self.version_edit.text().strip() or DEFAULT_XAL_VERSION
-            r = export_xanylabeling(records, export_dir, version)
-            msgs.append(f"X-AnyLabeling JSON: {r['json']} 个 (v{version})")
+        try:
+            if self.yolo_chk.isChecked():
+                r = export_yolo(records, export_dir)
+                msgs.append(f"YOLO: {r['labels']} 个 label + data.yaml")
+            if self.xal_chk.isChecked():
+                version = self.version_edit.text().strip() or DEFAULT_XAL_VERSION
+                r = export_xanylabeling(records, export_dir, version)
+                msgs.append(f"X-AnyLabeling JSON: {r['json']} 个 (v{version})")
+        except DiskSpaceError as exc:
+            error("磁盘空间不足", str(exc), self)
+            return
+        except Exception as exc:
+            logger.exception("导出失败")
+            error("导出失败", str(exc), self)
+            return
         if not msgs:
             warning("未选择格式", "请至少勾选一种导出格式。", self)
             return
@@ -639,17 +806,13 @@ class SenseNovaSynthPanel(QWidget):
         if classes_json:
             try:
                 self._classes = json.loads(classes_json)
-                self.classes_text.setPlainText(
-                    json.dumps(self._classes, ensure_ascii=False, indent=2))
             except json.JSONDecodeError:
-                self._classes = list(DEFAULT_CLASSES)
-                self.classes_text.setPlainText(
-                    json.dumps(DEFAULT_CLASSES, ensure_ascii=False, indent=2))
+                self._classes = [dict(c) for c in DEFAULT_CLASSES]
         else:
-            self._classes = list(DEFAULT_CLASSES)
-            self.classes_text.setPlainText(
-                json.dumps(DEFAULT_CLASSES, ensure_ascii=False, indent=2))
+            self._classes = [dict(c) for c in DEFAULT_CLASSES]
         self._refresh_class_combo()
+        self.class_combo.currentTextChanged.connect(self._on_class_selected)
+        self._load_class_into_form(self._current_class())
 
         # 目录已持久化则自动扫描
         if self.img_browser.path.strip():
@@ -661,10 +824,14 @@ class SenseNovaSynthPanel(QWidget):
 # ═══════════════════════════════════════════════════════════════════════
 
 def _np_to_qpixmap(arr: np.ndarray) -> QPixmap:
-    """RGB ndarray -> QPixmap"""
+    """RGB ndarray -> QPixmap（直接包装 numpy 缓冲，避免多余整图拷贝）"""
     from PySide6.QtGui import QImage
-    im = Image.fromarray(arr).convert("RGB")
-    data = im.tobytes("raw", "RGB")
-    qimg = QImage(data, im.width, im.height, im.width * 3,
-                  QImage.Format.Format_RGB888)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[:, :, None], 3, axis=2)
+    elif arr.shape[2] == 4:
+        arr = arr[:, :, :3]
+    arr = np.ascontiguousarray(arr)
+    h, w = arr.shape[:2]
+    qimg = QImage(arr.data, w, h, arr.strides[0],
+                  QImage.Format.Format_RGB888).copy()
     return QPixmap.fromImage(qimg)
