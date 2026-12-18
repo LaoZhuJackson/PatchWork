@@ -30,6 +30,7 @@ _PANEL_SPECS: dict[str, tuple[str, str]] = {
     "gpu_monitor": ("app.widgets.gpu_monitor", "GPUMonitorPanel"),
     "video_extract": ("app.widgets.video_extract", "VideoExtractPanel"),
     "ndjson_convert": ("app.widgets.ndjson_convert", "NDJSONConvertPanel"),
+    "commons_collect": ("app.widgets.commons_collect", "CommonsCollectPanel"),
     "export_onnx": ("app.widgets.export_onnx", "ExportONNXPanel"),
     "label_preview": ("app.widgets.label_preview", "LabelPreviewPanel"),
     "xanylabeling": ("app.widgets.xanylabeling", "XAnyLabelingPanel"),
@@ -148,6 +149,7 @@ class MainWindow(FluentWindow):
             "sensenova_synth",
             "sensenova_batch",
             "tts_preview",
+            "commons_collect",
         ]
 
         self._placeholder: dict[str, QWidget] = {}
@@ -230,6 +232,11 @@ class MainWindow(FluentWindow):
         self.addSubInterface(
             self._placeholder["ndjson_convert"],
             FIF.CODE, "NDJSON转换",
+            position=NavigationItemPosition.SCROLL,
+        )
+        self.addSubInterface(
+            self._placeholder["commons_collect"],
+            FIF.DOWNLOAD, "图像采集",
             position=NavigationItemPosition.SCROLL,
         )
         self.addSubInterface(

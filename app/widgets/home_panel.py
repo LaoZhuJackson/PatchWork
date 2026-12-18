@@ -35,6 +35,7 @@ _MODULES = [
     (FIF.TILES, "Label预览", "YOLO 标注文件可视化预览"),
     (FIF.LINK, "X-AnyLabeling", "一键启动外部标注工具"),
     (FIF.MICROPHONE, "TTS 试听", "Matcha-TTS 多音色试听，支持粤语与语速调节"),
+    (FIF.DOWNLOAD, "Commons采集", "按关键词/分类从 Wikimedia Commons 批量采集图片与元数据"),
 ]
 
 _BANNER_PATH = (
