@@ -55,6 +55,7 @@ app/
 │   ├── benchmark.py        # multi-adapter evaluation + comparison table
 │   ├── open_vocab_detect.py# YOLOE open-vocabulary: text prompts + zero-shot detect
 │   ├── ndjson_convert.py   # NDJSON → YOLO format dataset conversion
+│   ├── commons_collect.py  # Wikimedia Commons 图片采集: 关键词/分类/正则可配, 缓存续跑 + 下载
 │   ├── image_synthesis.py  # SAM background removal + compositing (white/black-hot, blend)
 │   ├── framediff_dataset.py# Frame Dynamics: 3-channel frame-diff dataset generation
 │   ├── json_manager.py     # JSON annotation manager (interval delete / empty generate)
@@ -94,6 +95,9 @@ app/
 │   ├── sensenova_batch.py   # run_batch(): 批量循环调 edit_image (生成标签过滤/断点/限速/取消/进度)
 │   ├── tif_clip.py          # probe_raster/read_preview/clip_polygons; rasterio 优先, gdalwarp 兜底
 │   ├── tts.py               # scan_tts_models / SherpaTtsEngine / OnnxMatchaTtsEngine / synthesize_to_wav
+│   ├── commons_collector.py # CommonsCollector: 分类递归/CirrusSearch 检索/多 Provider 汇总/下载/按内容去重 (无 Qt, 可取消)
+│   ├── image_providers.py   # Openverse / Flickr 元数据来源 Provider (统一行结构, 限速/重试/缓存)
+│   ├── commons_ai_config.py # Commons AI 提示词模板 + 约定 JSON 配置解析
 │   └── tts_tokenizer/       # 自建中/英/粤文本前端 (jieba + pypinyin + ToJyutping, 与 mywork 训练同源)
 └── utils/
     ├── worker.py           # Worker(QThread): override do_work(), signals finished/error/progress
