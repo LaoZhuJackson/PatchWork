@@ -120,12 +120,35 @@ def _clamp01(value: float) -> float:
 _YOLO_CLASS_CACHE: dict[Path, tuple[float, dict[int, str]]] = {}
 
 
-def load_yolo_class_names(*dirs: Path | None) -> dict[int, str]:
-    """从目录中的 classes.txt 读取类别名（行号即类别 id）。"""
+def _class_dir_candidates(*dirs: Path | None) -> list[Path]:
+    """候选查找目录：给定目录自身及最多 2 级父目录（去重保序）。
+
+    常见数据集布局是 ``<root>/images``、``<root>/labels``、``<root>/classes.txt``，
+    用户往往只选择 images / labels 子目录，因此需要向上找各级父目录。
+    """
+    result: list[Path] = []
+    seen: set[Path] = set()
     for d in dirs:
         if d is None:
             continue
-        p = Path(d) / "classes.txt"
+        try:
+            p = Path(d).resolve()
+        except OSError:
+            continue
+        for _ in range(3):  # 自身、父目录、祖父目录
+            if p not in seen:
+                seen.add(p)
+                result.append(p)
+            if p.parent == p:
+                break
+            p = p.parent
+    return result
+
+
+def load_yolo_class_names(*dirs: Path | None) -> dict[int, str]:
+    """从目录（含其最多 2 级父目录）中的 classes.txt 读取类别名（行号即类别 id）。"""
+    for d in _class_dir_candidates(*dirs):
+        p = d / "classes.txt"
         if not p.is_file():
             continue
         resolved = p.resolve()
@@ -139,7 +162,9 @@ def load_yolo_class_names(*dirs: Path | None) -> dict[int, str]:
                 return dict(cached[1])
             continue
         try:
-            lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+            lines = p.read_text(
+                encoding="utf-8-sig", errors="ignore",
+            ).splitlines()
         except OSError:
             logger.warning("读取 classes.txt 失败: %s", p, exc_info=True)
             continue

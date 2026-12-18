@@ -8,7 +8,7 @@
     ann_dir/val/...
 
 类别名优先从标注目录（或其上级目录）的 ``classes.txt`` 读取（行号 = 类别 id），
-找不到时回退到内置的 FWISD 12 类名称（id 0..11）。未知 id 回退 ``class_<id>``。
+找不到时回退到内置的 FWISD 12 类中文名称（id 0..11）。未知 id 回退 ``class_<id>``。
 
 本模块只做读取/数组转换，不绘制 QPixmap，可在后台线程调用。
 """
@@ -22,20 +22,20 @@ from PySide6.QtGui import QImage
 
 from app.services.label_reader import get_color
 
-# FWISD (Flood and Waterfront Infrastructure Segmentation Dataset) 类别定义
+# FWISD (Flood and Waterfront Infrastructure Segmentation Dataset) 类别定义（中文名）
 FWISD_CLASS_NAMES: dict[int, str] = {
-    0: "Background",
-    1: "Natural Water",
-    2: "Tree",
-    3: "Road-Passable",
-    4: "Road-Flooded",
-    5: "Building-Intact",
-    6: "Building-Damaged",
-    7: "Waterfront Structure-Intact",
-    8: "Waterfront Structure-Damaged",
-    9: "Vehicle-Land",
-    10: "Vehicle-Water",
-    11: "Floodwater",
+    0: "背景",
+    1: "自然水体",
+    2: "树木",
+    3: "可通行道路",
+    4: "被淹道路",
+    5: "完好建筑",
+    6: "受损建筑",
+    7: "完好滨水设施",
+    8: "受损滨水设施",
+    9: "陆地车辆",
+    10: "水中车辆",
+    11: "洪水",
 }
 
 MASK_ALPHA = 130  # 非背景类别的叠加不透明度（0-255）
